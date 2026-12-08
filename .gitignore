@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.sheaf
+*.sheaf-wal
+*.sheaf-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
