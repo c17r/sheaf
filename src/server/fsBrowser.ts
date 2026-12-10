@@ -62,10 +62,10 @@ export async function pickNativePath(mode: 'open-file' | 'save-file' | 'open-fol
     if (platform === 'darwin') {
       let script = '';
       if (mode === 'open-file') {
-        script = 'POSIX path of (choose file with prompt "Open Sheaf SQLite Library")';
+        script = 'POSIX path of (choose file with prompt "Open Sheaf Library")';
       } else if (mode === 'save-file') {
         script =
-          'POSIX path of (choose file name with prompt "Create Sheaf SQLite Library" default name "MyLibrary.sheaf")';
+          'POSIX path of (choose file name with prompt "Create Sheaf Library" default name "MyLibrary.sheaf")';
       } else {
         script = 'POSIX path of (choose folder with prompt "Select Quiver .qvlibrary / .qvnotebook / .qvnote")';
       }

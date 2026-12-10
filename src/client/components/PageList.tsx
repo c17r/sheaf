@@ -1,12 +1,21 @@
-import React from 'react';
-import { FilePlus, Search, Star, Trash2, X } from 'lucide-react';
-import type { CellType, PageSummary, SortDirection, SortField } from '../../shared/types';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Copy,
+  FilePlus,
+  MoreHorizontal,
+  RotateCcw,
+  Search,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { CellType, PageDetail, PageSummary, SortDirection, SortField } from '../../shared/types';
 
 interface PageListProps {
   width: number;
   heading: string;
   pages: PageSummary[];
-  activePageId: string | null;
+  activePage: PageDetail | null;
   searchQuery: string;
   sortBy: SortField;
   sortDir: SortDirection;
@@ -16,6 +25,10 @@ interface PageListProps {
   onSortChange: (sortBy: SortField, sortDir: SortDirection) => void;
   onSelectPage: (id: string) => void;
   onCreatePage: () => void;
+  onDuplicatePage: () => void;
+  onTrashPage: () => void;
+  onRestorePage: () => void;
+  onDeletePagePermanently: () => void;
   onEmptyTrash: () => void;
 }
 
@@ -44,7 +57,7 @@ export const PageList: React.FC<PageListProps> = ({
   width,
   heading,
   pages,
-  activePageId,
+  activePage,
   searchQuery,
   sortBy,
   sortDir,
@@ -54,33 +67,120 @@ export const PageList: React.FC<PageListProps> = ({
   onSortChange,
   onSelectPage,
   onCreatePage,
+  onDuplicatePage,
+  onTrashPage,
+  onRestorePage,
+  onDeletePagePermanently,
   onEmptyTrash,
 }) => {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const activePageId = activePage?.id ?? null;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onClickOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onClickOutside);
+    return () => window.removeEventListener('mousedown', onClickOutside);
+  }, [menuOpen]);
+
   return (
     <section className="sheaf-page-list" style={{ width }}>
       <div className="page-list-header">
         <div className="page-list-title-row">
           <span className="page-list-heading">{heading}</span>
-          {!isTrashView ? (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={onCreatePage}
-              title="New Page (Cmd/Ctrl+N)"
-            >
-              <FilePlus size={13} /> New
-            </button>
-          ) : (
-            pages.length > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            {!isTrashView ? (
               <button
                 type="button"
-                className="btn btn-danger btn-sm"
-                onClick={onEmptyTrash}
+                className="btn btn-primary btn-sm"
+                onClick={onCreatePage}
+                title="New Page (Cmd/Ctrl+Alt+N)"
               >
-                <Trash2 size={12} /> Empty
+                <FilePlus size={13} /> New
               </button>
-            )
-          )}
+            ) : (
+              pages.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={onEmptyTrash}
+                >
+                  <Trash2 size={12} /> Empty
+                </button>
+              )
+            )}
+
+            <div ref={menuRef} className="dropdown-wrap">
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={!activePage}
+                style={{ opacity: activePage ? 1 : 0.4 }}
+                onClick={() => setMenuOpen((v) => !v)}
+                title={activePage ? 'Page actions' : 'Select a page for actions'}
+                aria-label="Page actions"
+              >
+                <MoreHorizontal size={15} />
+              </button>
+              {menuOpen && activePage && (
+                <div className="dropdown-menu">
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onDuplicatePage();
+                    }}
+                  >
+                    <Copy size={14} /> Duplicate Page
+                  </button>
+                  <div className="dropdown-divider" />
+                  {activePage.isTrashed ? (
+                    <>
+                      <button
+                        type="button"
+                        className="dropdown-item"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onRestorePage();
+                        }}
+                      >
+                        <RotateCcw size={14} /> Restore Page
+                      </button>
+                      <button
+                        type="button"
+                        className="dropdown-item danger"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          if (window.confirm('Permanently delete this page?')) {
+                            onDeletePagePermanently();
+                          }
+                        }}
+                      >
+                        <Trash2 size={14} /> Delete Permanently
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dropdown-item danger"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onTrashPage();
+                      }}
+                    >
+                      <Trash2 size={14} /> Move to Trash
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
         <div className="search-box">

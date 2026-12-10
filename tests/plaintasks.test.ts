@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyPlainTasksTabCompletion,
   archiveCompletedTasks,
   createNewTaskAtLine,
   expandDatesInText,
@@ -7,6 +8,7 @@ import {
   getTodoDocumentStats,
   parseTodoDocument,
   resolveRelativeDate,
+  SECTION_SEPARATOR,
   toggleTaskCancelled,
   toggleTaskDone,
 } from '../src/shared/plaintasks.js';
@@ -139,5 +141,79 @@ describe('PlainTasks engine', () => {
     const mask = filterTodoLinesByTags(parsed, ['frontend']);
     // Alpha header + Task B visible; Task A, Beta, Task C hidden
     expect(mask).toEqual([true, false, true, false, false]);
+  });
+
+  it('supports all PlainTasks Tab completion rules and two-step timestamp filling', () => {
+    // Priority & today tags
+    const tRes = applyPlainTasksTabCompletion('  ☐ Ship it t', 13, fixedNow);
+    expect(tRes).toEqual({ content: '  ☐ Ship it @today', caret: 18 });
+
+    const cRes = applyPlainTasksTabCompletion('  ☐ Fix bug c', 13, fixedNow);
+    expect(cRes).toEqual({ content: '  ☐ Fix bug @critical', caret: 21 });
+
+    const hRes = applyPlainTasksTabCompletion('  ☐ Review h', 12, fixedNow);
+    expect(hRes).toEqual({ content: '  ☐ Review @high', caret: 16 });
+
+    const lRes = applyPlainTasksTabCompletion('  ☐ Polish l', 12, fixedNow);
+    expect(lRes).toEqual({ content: '  ☐ Polish @low', caret: 15 });
+
+    // Does NOT trigger mid-word (e.g. 'cat')
+    expect(applyPlainTasksTabCompletion('  ☐ Feed cat', 12, fixedNow)).toBeNull();
+
+    // Section separator
+    const sepRes = applyPlainTasksTabCompletion('  --', 4, fixedNow);
+    expect(sepRes).toEqual({ content: `  ${SECTION_SEPARATOR}`, caret: 2 + SECTION_SEPARATOR.length });
+
+    // d + Tab -> @due(|), then Tab again -> @due(2026-12-07)|
+    const d1 = applyPlainTasksTabCompletion('  ☐ Release d', 13, fixedNow)!;
+    expect(d1).toEqual({ content: '  ☐ Release @due()', caret: 17 });
+    const d2 = applyPlainTasksTabCompletion(d1.content, d1.caret, fixedNow)!;
+    expect(d2).toEqual({ content: '  ☐ Release @due(2026-12-07)', caret: 28 });
+
+    // d + Tab, type +3, Tab -> @due(2026-12-10)|
+    const dRel = applyPlainTasksTabCompletion('  ☐ Release @due(+3)', 19, fixedNow)!;
+    expect(dRel).toEqual({ content: '  ☐ Release @due(2026-12-10)', caret: 28 });
+
+    // s, cr, tg two-step Tab timestamps & est
+    const s1 = applyPlainTasksTabCompletion('  ☐ Work s', 10, fixedNow)!;
+    expect(s1).toEqual({ content: '  ☐ Work @started()', caret: 18 });
+    const s2 = applyPlainTasksTabCompletion(s1.content, s1.caret, fixedNow)!;
+    expect(s2).toEqual({ content: '  ☐ Work @started(2026-12-07 14:30)', caret: 35 });
+
+    const cr1 = applyPlainTasksTabCompletion('  ☐ Work cr', 11, fixedNow)!;
+    expect(cr1).toEqual({ content: '  ☐ Work @created()', caret: 18 });
+    const cr2 = applyPlainTasksTabCompletion(cr1.content, cr1.caret, fixedNow)!;
+    expect(cr2).toEqual({ content: '  ☐ Work @created(2026-12-07 14:30)', caret: 35 });
+
+    const tg1 = applyPlainTasksTabCompletion('  ☐ Work tg', 11, fixedNow)!;
+    expect(tg1).toEqual({ content: '  ☐ Work @toggle()', caret: 17 });
+    const tg2 = applyPlainTasksTabCompletion(tg1.content, tg1.caret, fixedNow)!;
+    expect(tg2).toEqual({ content: '  ☐ Work @toggle(2026-12-07 14:30)', caret: 34 });
+
+    const est1 = applyPlainTasksTabCompletion('  ☐ Work est', 12, fixedNow)!;
+    expect(est1).toEqual({ content: '  ☐ Work @est()', caret: 14 });
+  });
+
+  it('computes @lasted and @wasted durations from @started and @toggle tags', () => {
+    const startedDoc = 'Work:\n  ☐ Build feature @started(2026-12-07 12:00)';
+    const done = toggleTaskDone(startedDoc, 1, { autoTimestamp: true, now: fixedNow });
+    expect(done).toBe(
+      'Work:\n  ✔ Build feature @started(2026-12-07 12:00) @done(2026-12-07 14:30) @lasted(2h30m)'
+    );
+
+    // With pause (13:00) and resume (14:00) -> 1h + 30m = 1h30m
+    const toggledDoc =
+      'Work:\n  ☐ Build feature @started(2026-12-07 12:00) @toggle(2026-12-07 13:00) @toggle(2026-12-07 14:00)';
+    const doneWithToggle = toggleTaskDone(toggledDoc, 1, { autoTimestamp: true, now: fixedNow });
+    expect(doneWithToggle).toContain('@lasted(1h30m)');
+
+    const cancelled = toggleTaskCancelled(startedDoc, 1, { autoTimestamp: true, now: fixedNow });
+    expect(cancelled).toBe(
+      'Work:\n  ✘ Build feature @started(2026-12-07 12:00) @cancelled(2026-12-07 14:30) @wasted(2h30m)'
+    );
+
+    // Toggling back to pending strips @lasted / @wasted
+    const reset = toggleTaskDone(done, 1, { autoTimestamp: true, now: fixedNow });
+    expect(reset).toBe('Work:\n  ☐ Build feature @started(2026-12-07 12:00)');
   });
 });

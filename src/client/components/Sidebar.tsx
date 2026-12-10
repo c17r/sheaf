@@ -108,7 +108,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
             <div className="brand-meta">
               <span className="brand-name">{library.name || 'Sheaf'}</span>
-              <span className="brand-sub">SQLite Library</span>
             </div>
           </button>
 

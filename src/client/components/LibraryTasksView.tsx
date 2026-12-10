@@ -83,7 +83,7 @@ export const LibraryTasksView: React.FC<LibraryTasksViewProps> = ({
           <div>
             <h2 style={{ margin: 0, fontSize: 19 }}>Library Tasks</h2>
             <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
-              Aggregated across all PlainTasks To Do cells in this SQLite library · {tasks.length} shown
+              Aggregated across all PlainTasks To Do cells in this library · {tasks.length} shown
             </div>
           </div>
 

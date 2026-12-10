@@ -1,24 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef } from 'react';
+import { ExternalLink } from 'lucide-react';
 import {
-  Archive,
-  CalendarClock,
-  CheckSquare,
-  ChevronDown,
-  ChevronRight,
-  Code2,
-  ExternalLink,
-  HelpCircle,
-  ListChecks,
-  Plus,
-  XCircle,
-} from 'lucide-react';
-import {
+  applyPlainTasksTabCompletion,
   archiveCompletedTasks,
   createNewTaskAtLine,
   expandDatesInText,
-  filterTodoLinesByTags,
-  getTodoDocumentStats,
-  isArchiveSeparator,
+  getLeadingWhitespace,
+  isProjectLine,
   parseTodoDocument,
   toggleTaskCancelled,
   toggleTaskDone,
@@ -27,11 +15,10 @@ import type { ParsedTodoLine } from '../../../shared/types';
 
 interface TodoCellProps {
   value: string;
-  meta: Record<string, unknown>;
   autoTimestamp: boolean;
   onChange: (value: string) => void;
-  onChangeMeta?: (meta: Record<string, unknown>) => void;
   onNotify?: (msg: string) => void;
+  onNavigateEdge?: (direction: 'up' | 'down') => void;
 }
 
 const TOKEN_RE = /(@[a-zA-Z0-9_-]+(?:\([^)]*\))?|https?:\/\/[^\s)>"']+)/g;
@@ -75,9 +62,11 @@ export function renderPlainTaskRichText(
       else if (tagName === 'today') cls += ' pt-tag-today';
       else if (tagName === 'due') {
         cls += line.isOverdue ? ' pt-tag-overdue' : ' pt-tag-due';
-      } else if (tagName === 'done') cls += ' pt-tag-done';
-      else if (tagName === 'cancelled') cls += ' pt-tag-cancelled';
-      else if (tagName === 'project') cls += ' pt-tag-project';
+      } else if (tagName === 'done' || tagName === 'lasted') cls += ' pt-tag-done';
+      else if (tagName === 'cancelled' || tagName === 'wasted') cls += ' pt-tag-cancelled';
+      else if (tagName === 'started' || tagName === 'toggle' || tagName === 'created' || tagName === 'est') {
+        cls += ' pt-tag-meta';
+      } else if (tagName === 'project') cls += ' pt-tag-project';
 
       nodes.push(
         <span
@@ -122,73 +111,32 @@ function getPosAtLineCol(text: string, lineIndex: number, col: number): number {
 
 export const TodoCell: React.FC<TodoCellProps> = ({
   value,
-  meta,
   autoTimestamp,
   onChange,
-  onChangeMeta,
   onNotify,
+  onNavigateEdge,
 }) => {
-  const [mode, setMode] = useState<'interactive' | 'editor' | 'both'>('both');
-  const [activeTags, setActiveTags] = useState<string[]>([]);
-  const [quickTask, setQuickTask] = useState('');
-  const [showHelp, setShowHelp] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-
-  const collapsedProjects = useMemo(() => {
-    const raw = meta?.collapsedProjects;
-    return new Set<number>(Array.isArray(raw) ? (raw as number[]) : []);
-  }, [meta]);
-
   const parsedLines = useMemo(() => parseTodoDocument(value), [value]);
-  const stats = useMemo(() => getTodoDocumentStats(value), [value]);
-  const tagMask = useMemo(
-    () => filterTodoLinesByTags(parsedLines, activeTags),
-    [parsedLines, activeTags]
-  );
 
-  const projectByLine = useMemo(() => {
-    const map = new Map<number, (typeof stats.projects)[number]>();
-    for (const p of stats.projects) {
-      map.set(p.lineIndex, p);
-    }
-    return map;
-  }, [stats.projects]);
-
-  const hiddenByCollapse = useMemo(() => {
-    const hidden = new Set<number>();
-    for (const proj of stats.projects) {
-      if (collapsedProjects.has(proj.lineIndex)) {
-        for (let k = proj.lineIndex + 1; k <= proj.endLineIndex; k++) {
-          hidden.add(k);
-        }
-      }
-    }
-    return hidden;
-  }, [stats.projects, collapsedProjects]);
-
-  const toggleProjectCollapse = (lineIndex: number) => {
-    const next = new Set(collapsedProjects);
-    if (next.has(lineIndex)) next.delete(lineIndex);
-    else next.add(lineIndex);
-    onChangeMeta?.({
-      ...meta,
-      collapsedProjects: Array.from(next),
-    });
+  const syncHeight = () => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${ta.scrollHeight}px`;
   };
 
-  const toggleTagFilter = (tagName: string) => {
-    setActiveTags((prev) =>
-      prev.includes(tagName) ? prev.filter((t) => t !== tagName) : [...prev, tagName]
-    );
-  };
+  useLayoutEffect(() => {
+    syncHeight();
+  }, [value]);
 
-  const handleToggleDone = (lineIndex: number) => {
-    onChange(toggleTaskDone(value, lineIndex, { autoTimestamp }));
-  };
-
-  const handleToggleCancelled = (lineIndex: number) => {
-    onChange(toggleTaskCancelled(value, lineIndex, { autoTimestamp }));
-  };
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncHeight());
+    ro.observe(ta);
+    return () => ro.disconnect();
+  }, []);
 
   const handleArchive = () => {
     const res = archiveCompletedTasks(value);
@@ -198,33 +146,6 @@ export const TodoCell: React.FC<TodoCellProps> = ({
     } else {
       onNotify?.('No completed or cancelled tasks to archive');
     }
-  };
-
-  const handleExpandDates = () => {
-    const expanded = expandDatesInText(value);
-    if (expanded !== value) {
-      onChange(expanded);
-      onNotify?.('Expanded relative dates');
-    }
-  };
-
-  const handleQuickAdd = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = quickTask.trim();
-    if (!trimmed) return;
-    const expanded = expandDatesInText(trimmed);
-    const lines = value.split('\n');
-    const archiveIdx = lines.findIndex((l) => /^Archive:\s*$/i.test(l.trim()) || isArchiveSeparator(l));
-    const taskLine = `  ☐ ${expanded}`;
-    if (archiveIdx > 0) {
-      lines.splice(archiveIdx, 0, taskLine);
-    } else if (value.trim() === '') {
-      lines[0] = `☐ ${expanded}`;
-    } else {
-      lines.push(taskLine);
-    }
-    onChange(lines.join('\n'));
-    setQuickTask('');
   };
 
   const setCursorAfterUpdate = (nextText: string, lineIndex: number, col: number) => {
@@ -243,6 +164,20 @@ export const TodoCell: React.FC<TodoCellProps> = ({
     const selEnd = ta.selectionEnd;
     const lineIdx = getLineIndexAtPos(value, pos);
     const mod = e.metaKey || e.ctrlKey;
+
+    // Cross-cell navigation at position 0 (ArrowUp) and max position (ArrowDown)
+    if (!mod && !e.altKey && !e.shiftKey && pos === selEnd) {
+      if (e.key === 'ArrowUp' && pos === 0 && onNavigateEdge) {
+        e.preventDefault();
+        onNavigateEdge('up');
+        return;
+      }
+      if (e.key === 'ArrowDown' && pos === value.length && onNavigateEdge) {
+        e.preventDefault();
+        onNavigateEdge('down');
+        return;
+      }
+    }
 
     // ⌘/Ctrl + Enter OR ⌘/Ctrl + I -> New task / convert line to task
     if (mod && (e.key === 'Enter' || e.key.toLowerCase() === 'i') && !e.shiftKey) {
@@ -293,32 +228,19 @@ export const TodoCell: React.FC<TodoCellProps> = ({
       return;
     }
 
-    // `d` + Tab snippet -> inserts `@due()` with cursor inside parentheses!
+    // PlainTasks Tab completions (t, c, h, l, d, s, cr, tg, est, --) + fallback indent
     if (e.key === 'Tab' && !e.shiftKey && pos === selEnd) {
-      const before = value.slice(0, pos);
-      const after = value.slice(pos);
-      if (/(?:^|\s)d$/.test(before)) {
-        e.preventDefault();
-        const next = `${before.slice(0, -1)}@due()${after}`;
-        onChange(next);
-        const caret = pos - 1 + '@due('.length;
+      e.preventDefault();
+      const completed = applyPlainTasksTabCompletion(value, pos);
+      if (completed) {
+        onChange(completed.content);
         window.requestAnimationFrame(() => {
           ta.focus();
-          ta.setSelectionRange(caret, caret);
+          ta.setSelectionRange(completed.caret, completed.caret);
         });
         return;
       }
 
-      // If cursor is right inside `@due(+3)` or just after, expand date on Tab
-      const expanded = expandDatesInText(value);
-      if (expanded !== value) {
-        e.preventDefault();
-        onChange(expanded);
-        return;
-      }
-
-      // Otherwise indent current line by 2 spaces
-      e.preventDefault();
       const lines = value.split('\n');
       lines[lineIdx] = `  ${lines[lineIdx]}`;
       const next = lines.join('\n');
@@ -345,278 +267,52 @@ export const TodoCell: React.FC<TodoCellProps> = ({
       return;
     }
 
-    // Auto-expand relative dates on plain Enter
-    if (e.key === 'Enter' && !mod) {
-      const expanded = expandDatesInText(value);
-      if (expanded !== value) {
-        onChange(expanded);
-      }
+    // Plain Enter: preserve current indent (and indent under Project: headers) + auto-expand relative dates
+    if (e.key === 'Enter' && !mod && !e.shiftKey) {
+      e.preventDefault();
+      const lines = value.split('\n');
+      const curLine = lines[lineIdx] ?? '';
+      const baseIndent = getLeadingWhitespace(curLine);
+
+      // Compute caret offset within the current line
+      const lineStart = value.lastIndexOf('\n', pos - 1) + 1;
+      const lineEndIdx = value.indexOf('\n', pos);
+      const lineEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
+      const atEndOfLine = selEnd === lineEnd;
+
+      const nextIndent =
+        atEndOfLine && isProjectLine(curLine) ? `${baseIndent}  ` : baseIndent;
+
+      const beforeRaw = value.slice(0, pos);
+      const afterRaw = value.slice(selEnd);
+      const beforeExpanded = expandDatesInText(beforeRaw);
+      // If splitting inside leading whitespace, don't duplicate spaces
+      const trimmedAfter = pos < lineStart + baseIndent.length ? afterRaw.trimStart() : afterRaw;
+      const next = `${beforeExpanded}\n${nextIndent}${trimmedAfter}`;
+      const nextCaret = beforeExpanded.length + 1 + nextIndent.length;
+
+      onChange(next);
+      window.requestAnimationFrame(() => {
+        ta.focus();
+        ta.setSelectionRange(nextCaret, nextCaret);
+      });
     }
   };
 
-  const activeTaskCount = stats.pending + stats.done;
-  const pct = activeTaskCount > 0 ? Math.round((stats.done / activeTaskCount) * 100) : 0;
-
   return (
-    <div>
-      {/* PlainTasks Toolbar & Stats */}
-      <div className="todo-cell-toolbar">
-        <div className="todo-stats-bar">
-          <div className="todo-progress-track" title={`${pct}% completed`}>
-            <div className="todo-progress-fill" style={{ width: `${pct}%` }} />
-          </div>
-          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-            {stats.done}/{activeTaskCount} done
-          </span>
-          {stats.overdue > 0 && (
-            <span className="pt-tag pt-tag-overdue">{stats.overdue} overdue</span>
-          )}
-          {stats.today > 0 && (
-            <span className="pt-tag pt-tag-today">{stats.today} today</span>
-          )}
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={handleExpandDates}
-            title="Expand shorthand dates like @due(+3), @due(+2w), @due(tomorrow)"
-          >
-            <CalendarClock size={13} />
-            <span>Dates</span>
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={handleArchive}
-            title="Archive done & cancelled tasks (Cmd/Ctrl+Shift+A)"
-          >
-            <Archive size={13} />
-            <span>Archive</span>
-          </button>
-          <div className="segmented-control">
-            <button
-              type="button"
-              className={`segmented-btn ${mode === 'interactive' ? 'active' : ''}`}
-              onClick={() => setMode('interactive')}
-              title="Interactive checklist view"
-            >
-              <ListChecks size={12} />
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${mode === 'both' ? 'active' : ''}`}
-              onClick={() => setMode('both')}
-              title="Split interactive + PlainTasks text"
-            >
-              <CheckSquare size={12} />
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${mode === 'editor' ? 'active' : ''}`}
-              onClick={() => setMode('editor')}
-              title="PlainTasks text editor"
-            >
-              <Code2 size={12} />
-            </button>
-          </div>
-          <button
-            type="button"
-            className={`icon-btn ${showHelp ? 'active' : ''}`}
-            onClick={() => setShowHelp((v) => !v)}
-            title="PlainTasks keyboard shortcuts"
-          >
-            <HelpCircle size={13} />
-          </button>
-        </div>
-      </div>
-
-      {showHelp && (
-        <div
-          style={{
-            padding: '8px 12px',
-            background: 'var(--accent-soft)',
-            borderBottom: '1px solid var(--border)',
-            fontSize: 11.5,
-            color: 'var(--text-secondary)',
-            display: 'flex',
-            flexWrap: 'wrap',
-            gap: '8px 16px',
-          }}
-        >
-          <span><strong>⌘/Ctrl+Enter</strong> or <strong>⌘/Ctrl+I</strong>: New task</span>
-          <span><strong>⌘/Ctrl+D</strong>: Toggle done</span>
-          <span><strong>Alt+C</strong> / <strong>Ctrl+C</strong>: Cancel task</span>
-          <span><strong>⌘/Ctrl+Shift+A</strong>: Archive done</span>
-          <span><strong>d + Tab</strong>: Insert <code>@due()</code></span>
-          <span><strong>@due(+3 / +2w / 15)</strong>: Auto-expand date</span>
-          <span><strong>⌘/Ctrl+Shift+U</strong>: Open URL</span>
-        </div>
-      )}
-
-      {/* In-cell @tag filter bar */}
-      {stats.tags.length > 0 && (
-        <div className="todo-tag-bar">
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Filter:</span>
-          {stats.tags.slice(0, 14).map((t) => {
-            const active = activeTags.includes(t.name);
-            return (
-              <button
-                key={t.name}
-                type="button"
-                className={`todo-tag-filter ${active ? 'active' : ''}`}
-                onClick={() => toggleTagFilter(t.name)}
-              >
-                @{t.name} ({t.count})
-              </button>
-            );
-          })}
-          {activeTags.length > 0 && (
-            <button
-              type="button"
-              className="icon-btn"
-              style={{ fontSize: 11, padding: '1px 6px' }}
-              onClick={() => setActiveTags([])}
-            >
-              Clear
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Interactive PlainTasks Checklist View */}
-      {(mode === 'interactive' || mode === 'both') && (
-        <div
-          className="todo-interactive-list"
-          style={mode === 'both' ? { borderBottom: '1px solid var(--border)' } : undefined}
-        >
-          {parsedLines.map((line) => {
-            if (hiddenByCollapse.has(line.lineIndex)) return null;
-            if (!tagMask[line.lineIndex]) return null;
-            if (line.kind === 'blank') {
-              return <div key={line.lineIndex} style={{ height: 6 }} />;
-            }
-
-            if (line.kind === 'project' || line.kind === 'archive_header') {
-              const pStat = projectByLine.get(line.lineIndex);
-              const isCollapsed = collapsedProjects.has(line.lineIndex);
-              return (
-                <div
-                  key={line.lineIndex}
-                  className="todo-project-row"
-                  style={{ paddingLeft: line.indent * 10 }}
-                  onClick={() => toggleProjectCollapse(line.lineIndex)}
-                >
-                  {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                  <span style={{ color: line.kind === 'archive_header' ? 'var(--text-muted)' : undefined }}>
-                    {line.text}:
-                  </span>
-                  {pStat && pStat.total > 0 && (
-                    <span className="todo-project-stat">
-                      {pStat.done}/{pStat.total - pStat.cancelled}
-                    </span>
-                  )}
-                </div>
-              );
-            }
-
-            if (line.kind === 'task') {
-              const sym = line.status === 'done' ? '✔' : line.status === 'cancelled' ? '✘' : '☐';
-              return (
-                <div
-                  key={line.lineIndex}
-                  className="todo-row"
-                  style={{ paddingLeft: line.indent * 10 + 4 }}
-                >
-                  <button
-                    type="button"
-                    className={`todo-check-btn ${line.status}`}
-                    onClick={(e) => {
-                      if (e.shiftKey) handleToggleCancelled(line.lineIndex);
-                      else handleToggleDone(line.lineIndex);
-                    }}
-                    title="Click to toggle done · Shift+Click to cancel"
-                  >
-                    {sym}
-                  </button>
-                  <div className={`todo-task-text ${line.status}`}>
-                    {renderPlainTaskRichText(line.text, line, toggleTagFilter)}
-                  </div>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    style={{ padding: '1px 3px', opacity: 0.55 }}
-                    title="Toggle cancelled (✘)"
-                    onClick={() => handleToggleCancelled(line.lineIndex)}
-                  >
-                    <XCircle size={12} />
-                  </button>
-                </div>
-              );
-            }
-
-            // Note / Separator
-            if (isArchiveSeparator(line.raw)) {
-              return (
-                <hr
-                  key={line.lineIndex}
-                  style={{ border: 'none', borderTop: '1px dashed var(--border-strong)', margin: '8px 0' }}
-                />
-              );
-            }
-            return (
-              <div
-                key={line.lineIndex}
-                style={{
-                  paddingLeft: line.indent * 10 + 24,
-                  color: 'var(--text-muted)',
-                  fontStyle: 'italic',
-                  fontSize: '0.92em',
-                }}
-              >
-                {renderPlainTaskRichText(line.text, line, toggleTagFilter)}
-              </div>
-            );
-          })}
-
-          {/* Quick inline add task */}
-          <form
-            onSubmit={handleQuickAdd}
-            style={{ display: 'flex', gap: 6, marginTop: 8, paddingTop: 6, borderTop: '1px dashed var(--border)' }}
-          >
-            <input
-              type="text"
-              className="text-input"
-              style={{ fontSize: 12, padding: '4px 8px', fontFamily: 'var(--font-mono)' }}
-              placeholder="Quick add task... e.g. Ship v1.0 @high @due(+3)"
-              value={quickTask}
-              onChange={(e) => setQuickTask(e.target.value)}
-            />
-            <button type="submit" className="btn btn-sm">
-              <Plus size={12} /> Add
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* Raw PlainTasks Editor */}
-      {(mode === 'editor' || mode === 'both') && (
-        <textarea
-          ref={textareaRef}
-          className="todo-editor-textarea"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={handleTextareaKeyDown}
-          onBlur={() => {
-            const expanded = expandDatesInText(value);
-            if (expanded !== value) onChange(expanded);
-          }}
-          placeholder={`Project:\n  ☐ Write PlainTasks here (⌘/Ctrl+Enter new task, ⌘/Ctrl+D done, Alt+C cancel, ⌘/Ctrl+Shift+A archive)`}
-          spellCheck={false}
-          rows={Math.max(5, Math.min(20, value.split('\n').length + 1))}
-        />
-      )}
-    </div>
+    <textarea
+      ref={textareaRef}
+      className="todo-editor-textarea"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={handleTextareaKeyDown}
+      onBlur={() => {
+        const expanded = expandDatesInText(value);
+        if (expanded !== value) onChange(expanded);
+      }}
+      placeholder={`Project:\n  ☐ Write PlainTasks here (⌘/Ctrl+Enter new task, ⌘/Ctrl+D done, Alt+C cancel, ⌘/Ctrl+Shift+A archive)`}
+      spellCheck={false}
+      rows={1}
+    />
   );
 };

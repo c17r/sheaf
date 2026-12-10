@@ -14,6 +14,7 @@ import type {
   TagInfo,
 } from '../shared/types';
 import { api } from './api';
+import { resolveCodeTheme } from './utils/codemirrorThemes';
 import { LibraryModal } from './components/LibraryModal';
 import { LibraryTasksView } from './components/LibraryTasksView';
 import { PageEditor } from './components/PageEditor';
@@ -26,7 +27,8 @@ import { type NavSelection, Sidebar } from './components/Sidebar';
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
-  codeTheme: 'one-dark',
+  codeTheme: 'auto',
+  codeThemeExplicit: false,
   fontSize: 15,
   codeFontSize: 13,
   plainTasksDateFormat: 'YYYY-MM-DD HH:MM',
@@ -127,6 +129,7 @@ export const App: React.FC = () => {
   }, []);
 
   const isDark = settings.theme === 'dark' || (settings.theme === 'system' && systemDark);
+  const resolvedCodeTheme = resolveCodeTheme(settings.codeTheme, isDark);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
@@ -273,7 +276,7 @@ export const App: React.FC = () => {
     } else {
       setActivePage(null);
     }
-    notify('Opened SQLite library');
+    notify('Opened Sheaf library');
   };
 
   const handleCreateLibrary = async (libPath: string, name?: string, seedSample = true) => {
@@ -290,7 +293,7 @@ export const App: React.FC = () => {
     } else {
       setActivePage(null);
     }
-    notify('Created SQLite library');
+    notify('Created Sheaf library');
   };
 
   const handleCloseLibrary = async () => {
@@ -495,7 +498,7 @@ export const App: React.FC = () => {
         </div>
         <h1 style={{ margin: '0 0 8px', fontSize: 28, color: 'var(--text-primary)' }}>Sheaf</h1>
         <p style={{ margin: '0 0 22px', maxWidth: 420, fontSize: 14, lineHeight: 1.6 }}>
-          A local, SQLite-backed programmer&apos;s notebook inspired by Quiver — with Books, Pages,
+          A local programmer&apos;s notebook inspired by Quiver — with Books, Pages,
           modular Cells, embedded attachments, and PlainTasks To Do lists.
         </p>
         <div style={{ display: 'flex', gap: 10 }}>
@@ -504,7 +507,7 @@ export const App: React.FC = () => {
             className="btn btn-primary"
             onClick={() => setLibraryModalOpen(true)}
           >
-            <FolderOpen size={15} /> Open or Create SQLite Library
+            <FolderOpen size={15} /> Open or Create Sheaf Library
           </button>
         </div>
 
@@ -630,7 +633,7 @@ export const App: React.FC = () => {
                 width={layout.pageListWidth}
                 heading={pageListHeading}
                 pages={pages}
-                activePageId={activePage?.id ?? null}
+                activePage={activePage}
                 searchQuery={searchQuery}
                 sortBy={sortBy}
                 sortDir={sortDir}
@@ -643,6 +646,39 @@ export const App: React.FC = () => {
                 }}
                 onSelectPage={(id) => void handleSelectPage(id)}
                 onCreatePage={() => void handleCreatePage()}
+                onDuplicatePage={async () => {
+                  if (!activePage) return;
+                  const res = await api.duplicatePage(activePage.id);
+                  setActivePage(res.page);
+                  await refreshLibraryData();
+                  await refreshPageList();
+                  notify('Page duplicated');
+                }}
+                onTrashPage={async () => {
+                  if (!activePage) return;
+                  await api.trashPage(activePage.id);
+                  setActivePage(null);
+                  await refreshLibraryData();
+                  await refreshPageList();
+                  notify('Moved page to Trash');
+                }}
+                onRestorePage={async () => {
+                  if (!activePage) return;
+                  await api.restorePage(activePage.id);
+                  const refreshed = await api.getPage(activePage.id, false);
+                  setActivePage(refreshed.page);
+                  await refreshLibraryData();
+                  await refreshPageList();
+                  notify('Restored page from Trash');
+                }}
+                onDeletePagePermanently={async () => {
+                  if (!activePage) return;
+                  await api.deletePagePermanently(activePage.id);
+                  setActivePage(null);
+                  await refreshLibraryData();
+                  await refreshPageList();
+                  notify('Page permanently deleted');
+                }}
                 onEmptyTrash={async () => {
                   if (!window.confirm('Permanently delete all pages in Trash?')) return;
                   const res = await api.emptyTrash();
@@ -682,7 +718,7 @@ export const App: React.FC = () => {
               allTags={tags}
               viewMode={viewMode}
               splitRatio={layout.splitRatio}
-              codeTheme={settings.codeTheme}
+              codeTheme={resolvedCodeTheme}
               isDark={isDark}
               autoTimestamp={settings.plainTasksAutoTimestamp}
               showSidebar={showPanes}
@@ -703,20 +739,6 @@ export const App: React.FC = () => {
               onUpdateCell={handleUpdateCell}
               onDeleteCell={(cellId) => void handleDeleteCell(cellId)}
               onReorderCells={(cellIds) => void handleReorderCells(cellIds)}
-              onDuplicatePage={async () => {
-                const res = await api.duplicatePage(activePage.id);
-                setActivePage(res.page);
-                await refreshLibraryData();
-                await refreshPageList();
-                notify('Page duplicated');
-              }}
-              onTrashPage={async () => {
-                await api.trashPage(activePage.id);
-                setActivePage(null);
-                await refreshLibraryData();
-                await refreshPageList();
-                notify('Moved page to Trash');
-              }}
               onRestorePage={async () => {
                 await api.restorePage(activePage.id);
                 const refreshed = await api.getPage(activePage.id, false);
@@ -798,7 +820,7 @@ export const App: React.FC = () => {
       {presentationOpen && activePage && (
         <PresentationModal
           page={activePage}
-          codeTheme={settings.codeTheme}
+          codeTheme={resolvedCodeTheme}
           isDark={isDark}
           autoTimestamp={settings.plainTasksAutoTimestamp}
           onUpdateCellContent={(cellId, nextContent) =>

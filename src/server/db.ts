@@ -1217,9 +1217,9 @@ export class SheafDatabase {
           type: 'markdown',
           content: `# Welcome to Sheaf
 
-**Sheaf** is a local, SQLite-backed programmer's notebook inspired by **Quiver**.
+**Sheaf** is a local programmer's notebook inspired by **Quiver**.
 
-Every library is a single self-contained \`.sheaf\` SQLite file storing your **Books**, **Pages**, **Cells**, **Tags**, full-text search index, and embedded **Attachments**.
+Every library is a single self-contained \`.sheaf\` file storing your **Books**, **Pages**, **Cells**, **Tags**, full-text search index, and embedded **Attachments**.
 
 - Switch between **Editor**, **Split Preview**, and **Preview** modes in the top bar.
 - Launch **Presentation Mode** to present any page cleanly full-screen.
@@ -1232,7 +1232,7 @@ Every library is a single self-contained \`.sheaf\` SQLite file storing your **B
   ☐ Press Cmd/Ctrl+Enter on a line to create a new task
   ☐ Type @due(+3) and press Enter or Tab to expand relative dates @due(+3)
   ☐ Press Cmd/Ctrl+Shift+A to archive completed tasks into Archive:
-  ✔ Created your first SQLite library @done(2026-12-07 09:00)
+  ✔ Created your first Sheaf library @done(2026-12-07 09:00)
 
 Shortcuts Reference:
   ☐ Cancel a task with Alt+C (or Ctrl+C on macOS) @low
@@ -1260,7 +1260,7 @@ export function summarize(lib: Library): string {
           type: 'diagram',
           language: 'mermaid',
           content: `flowchart LR
-  L["SQLite Library (.sheaf)"] --> B["Books"]
+  L["Sheaf Library (.sheaf)"] --> B["Books"]
   B --> P["Pages"]
   P --> C1["Markdown / Text"]
   P --> C2["Code / LaTeX / Diagram"]
@@ -1294,7 +1294,7 @@ Link back to [[Welcome to Sheaf]] using wiki links or \`sheaf://page/${welcomePa
         {
           type: 'todo',
           content: `Backend Tasks:
-  ☐ Benchmark SQLite FTS5 query latency @high @perf @due(+2)
+  ☐ Benchmark full-text search query latency @high @perf @due(+2)
   ☐ Verify Quiver .qvlibrary attachment import @critical @today
   Sub-project:
     ☐ Test nested project completion stats @due(+1w)

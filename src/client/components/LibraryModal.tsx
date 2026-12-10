@@ -109,9 +109,9 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
               <Database size={14} />
             </div>
             <div>
-              <h3 className="modal-title">Sheaf SQLite Libraries</h3>
+              <h3 className="modal-title">Sheaf Libraries</h3>
               <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                Each library is a self-contained SQLite file (.sheaf)
+                Each library is a self-contained file (.sheaf)
               </div>
             </div>
           </div>
@@ -208,7 +208,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
             )}
 
             <div className="form-field">
-              <label className="form-label">SQLite File Path</label>
+              <label className="form-label">File Path</label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
                   type="text"

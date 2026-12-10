@@ -5,7 +5,8 @@ import type { AppSettings, RecentLibrary } from '../shared/types.js';
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
-  codeTheme: 'one-dark',
+  codeTheme: 'auto',
+  codeThemeExplicit: false,
   fontSize: 15,
   codeFontSize: 13,
   plainTasksDateFormat: 'YYYY-MM-DD HH:MM',
@@ -42,11 +43,16 @@ export function loadSettings(): AppSettings {
           exists: fs.existsSync(r.path),
         }))
       : [];
-    return {
+    const merged: AppSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
       recentLibraries,
     };
+    // Migrate legacy implicit 'one-dark' default so code cells follow app light/dark theme automatically
+    if (!parsed.codeThemeExplicit && parsed.codeTheme === 'one-dark') {
+      merged.codeTheme = 'auto';
+    }
+    return merged;
   } catch {
     return { ...DEFAULT_SETTINGS, recentLibraries: [] };
   }

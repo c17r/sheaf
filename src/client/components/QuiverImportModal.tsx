@@ -73,8 +73,8 @@ export const QuiverImportModal: React.FC<QuiverImportModalProps> = ({
           <p style={{ marginTop: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
             Select a <code>.qvlibrary</code>, <code>.qvnotebook</code>, or <code>.qvnote</code>{' '}
             folder. Notebooks become Sheaf Books, notes become Pages with all cells & tags, and
-            embedded <code>resources/</code> images/files are imported directly into the SQLite
-            database.
+            embedded <code>resources/</code> images/files are imported directly into the Sheaf
+            library.
           </p>
 
           <form onSubmit={handleImport}>
@@ -178,7 +178,7 @@ export const QuiverImportModal: React.FC<QuiverImportModalProps> = ({
                 <div style={{ marginTop: 4, color: 'var(--text-primary)' }}>
                   Books created: <strong>{result.booksCreated}</strong> · Pages imported:{' '}
                   <strong>{result.pagesImported}</strong> · Cells:{' '}
-                  <strong>{result.cellsImported}</strong> · SQLite attachments:{' '}
+                  <strong>{result.cellsImported}</strong> · Library attachments:{' '}
                   <strong>{result.attachmentsImported}</strong>
                 </div>
                 {result.warnings.length > 0 && (

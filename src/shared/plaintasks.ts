@@ -13,6 +13,7 @@ export const SYMBOLS = {
 } as const;
 
 export const ARCHIVE_SEPARATOR = '＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿';
+export const SECTION_SEPARATOR = '--- ✄ -----------------------';
 
 const TASK_PENDING_RE = /^(\s*)(?:☐|\[\s\]|-|\*)\s+(.*)$/;
 const TASK_DONE_RE = /^(\s*)(?:✔|✓|\[[xX]\])\s+(.*)$/;
@@ -59,7 +60,7 @@ export function isArchiveHeader(raw: string): boolean {
 
 export function isArchiveSeparator(raw: string): boolean {
   const trimmed = raw.trim();
-  return /^[＿_─-]{3,}$/.test(trimmed);
+  return /^[＿_─-]{3,}$/.test(trimmed) || /^---\s*✄\s*-+$/.test(trimmed);
 }
 
 export function isProjectLine(raw: string): boolean {
@@ -507,7 +508,68 @@ function stripStatusTimestampTags(text: string): string {
   return text
     .replace(/\s*@done(?:\([^)]*\))?/gi, '')
     .replace(/\s*@cancelled(?:\([^)]*\))?/gi, '')
+    .replace(/\s*@lasted(?:\([^)]*\))?/gi, '')
+    .replace(/\s*@wasted(?:\([^)]*\))?/gi, '')
     .replace(/\s+$/, '');
+}
+
+function parsePlainTasksDateTime(raw: string): Date | null {
+  const m = raw
+    .trim()
+    .match(/^(\d{2,4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/);
+  if (!m) return null;
+  let y = parseInt(m[1], 10);
+  if (y < 100) y += 2000;
+  const mo = parseInt(m[2], 10) - 1;
+  const d = parseInt(m[3], 10);
+  const h = m[4] ? parseInt(m[4], 10) : 0;
+  const mi = m[5] ? parseInt(m[5], 10) : 0;
+  const dt = new Date(y, mo, d, h, mi);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+function formatDuration(totalMs: number): string {
+  const totalMinutes = Math.max(0, Math.round(totalMs / 60000));
+  if (totalMinutes < 1) return '<1m';
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const mins = totalMinutes % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  return parts.join('') || '<1m';
+}
+
+function computeElapsedTag(tags: ParsedTaskTag[], now: Date, tagName: 'lasted' | 'wasted'): string {
+  const startedTag = tags.find((t) => t.name === 'started' && t.value);
+  if (!startedTag?.value) return '';
+  const startDt = parsePlainTasksDateTime(startedTag.value);
+  if (!startDt) return '';
+
+  const toggles = tags
+    .filter((t) => t.name === 'toggle' && t.value)
+    .map((t) => parsePlainTasksDateTime(t.value!))
+    .filter((d): d is Date => d !== null)
+    .sort((a, b) => a.getTime() - b.getTime());
+
+  let elapsedMs = 0;
+  let segmentStart: Date | null = startDt;
+  for (const t of toggles) {
+    if (segmentStart) {
+      if (t.getTime() >= segmentStart.getTime()) {
+        elapsedMs += t.getTime() - segmentStart.getTime();
+      }
+      segmentStart = null; // paused
+    } else {
+      segmentStart = t; // resumed
+    }
+  }
+  if (segmentStart && now.getTime() >= segmentStart.getTime()) {
+    elapsedMs += now.getTime() - segmentStart.getTime();
+  }
+
+  return ` @${tagName}(${formatDuration(elapsedMs)})`;
 }
 
 export interface ToggleOptions {
@@ -537,7 +599,8 @@ export function toggleTaskDone(
       lines[lineIndex] = `${indent}${SYMBOLS.pending} ${cleanBody}`;
     } else {
       const stamp = autoTimestamp ? ` @done(${formatTimestamp(now)})` : '';
-      lines[lineIndex] = `${indent}${SYMBOLS.done} ${cleanBody}${stamp}`;
+      const elapsed = autoTimestamp ? computeElapsedTag(parsed.tags, now, 'lasted') : '';
+      lines[lineIndex] = `${indent}${SYMBOLS.done} ${cleanBody}${stamp}${elapsed}`;
     }
     return lines.join('\n');
   }
@@ -574,7 +637,8 @@ export function toggleTaskCancelled(
       lines[lineIndex] = `${indent}${SYMBOLS.pending} ${cleanBody}`;
     } else {
       const stamp = autoTimestamp ? ` @cancelled(${formatTimestamp(now)})` : '';
-      lines[lineIndex] = `${indent}${SYMBOLS.cancelled} ${cleanBody}${stamp}`;
+      const elapsed = autoTimestamp ? computeElapsedTag(parsed.tags, now, 'wasted') : '';
+      lines[lineIndex] = `${indent}${SYMBOLS.cancelled} ${cleanBody}${stamp}${elapsed}`;
     }
     return lines.join('\n');
   }
@@ -586,6 +650,125 @@ export function toggleTaskCancelled(
   }
 
   return content;
+}
+
+export interface TabCompletionResult {
+  content: string;
+  caret: number;
+}
+
+const SIMPLE_TAB_SNIPPETS: Record<string, string> = {
+  t: '@today',
+  c: '@critical',
+  h: '@high',
+  l: '@low',
+  '--': SECTION_SEPARATOR,
+};
+
+const PAREN_TAB_SNIPPETS: Record<string, string> = {
+  d: 'due',
+  s: 'started',
+  cr: 'created',
+  tg: 'toggle',
+  est: 'est',
+};
+
+/**
+ * Applies Sublime PlainTasks Tab-completion rules at the given caret offset.
+ * Returns null if no PlainTasks snippet applies (so caller can indent normally).
+ */
+export function applyPlainTasksTabCompletion(
+  content: string,
+  pos: number,
+  now: Date = new Date()
+): TabCompletionResult | null {
+  const before = content.slice(0, pos);
+  const after = content.slice(pos);
+
+  // 1. Caret inside `@(due|started|created|toggle|est)(...)` right before `)` or inside parens
+  const openTagMatch = before.match(/@(due|started|created|toggle|est)\(([^()\n]*)$/i);
+  if (openTagMatch && after.startsWith(')')) {
+    const tagName = openTagMatch[1].toLowerCase();
+    const inner = openTagMatch[2].trim();
+    const prefixStart = before.length - openTagMatch[0].length;
+    const prefix = before.slice(0, prefixStart);
+    const restAfterClose = after.slice(1); // consume ')'
+
+    if (inner === '') {
+      if (tagName === 'due') {
+        const filled = `@due(${formatDateYMD(now)})`;
+        return {
+          content: `${prefix}${filled}${restAfterClose}`,
+          caret: prefix.length + filled.length,
+        };
+      }
+      if (tagName === 'started' || tagName === 'created' || tagName === 'toggle') {
+        const filled = `@${tagName}(${formatTimestamp(now)})`;
+        return {
+          content: `${prefix}${filled}${restAfterClose}`,
+          caret: prefix.length + filled.length,
+        };
+      }
+      // @est() -> jump past ')'
+      return {
+        content,
+        caret: pos + 1,
+      };
+    }
+
+    // Non-empty inner value: expand relative date if applicable and jump caret after ')'
+    if (tagName === 'due' || tagName === 'started' || tagName === 'created' || tagName === 'toggle') {
+      const resolved = resolveRelativeDate(inner, now);
+      if (resolved) {
+        const filled = `@${tagName}(${resolved})`;
+        return {
+          content: `${prefix}${filled}${restAfterClose}`,
+          caret: prefix.length + filled.length,
+        };
+      }
+    }
+    return {
+      content,
+      caret: pos + 1,
+    };
+  }
+
+  // 2. Trigger token immediately before caret (preceded by start of line or whitespace)
+  const tokenMatch = before.match(/(^|[\s])(--|cr|tg|est|t|c|h|l|d|s)$/);
+  if (tokenMatch) {
+    const trigger = tokenMatch[2];
+    const replaceStart = before.length - trigger.length;
+    const head = before.slice(0, replaceStart);
+
+    if (trigger in SIMPLE_TAB_SNIPPETS) {
+      const replacement = SIMPLE_TAB_SNIPPETS[trigger];
+      return {
+        content: `${head}${replacement}${after}`,
+        caret: head.length + replacement.length,
+      };
+    }
+
+    if (trigger in PAREN_TAB_SNIPPETS) {
+      const tagName = PAREN_TAB_SNIPPETS[trigger];
+      const replacement = `@${tagName}()`;
+      return {
+        content: `${head}${replacement}${after}`,
+        caret: head.length + tagName.length + 2, // inside parentheses
+      };
+    }
+  }
+
+  // 3. Fallback: if shorthand dates exist elsewhere in the document, expand them
+  const expanded = expandDatesInText(content, now);
+  if (expanded !== content) {
+    const beforeExpanded = expandDatesInText(before, now);
+    return {
+      content: expanded,
+      caret: beforeExpanded.length,
+    };
+  }
+
+  return null;
 }
 
 export function createNewTaskAtLine(

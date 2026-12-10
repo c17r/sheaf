@@ -80,10 +80,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <select
               className="text-input"
               value={settings.codeTheme}
-              onChange={(e) => void onUpdateSettings({ codeTheme: e.target.value as CodeTheme })}
+              onChange={(e) => {
+                const next = e.target.value as CodeTheme;
+                void onUpdateSettings({
+                  codeTheme: next,
+                  codeThemeExplicit: next !== 'auto',
+                });
+              }}
             >
-              <option value="one-dark">One Dark</option>
+              <option value="auto">Match App Theme (Auto)</option>
               <option value="github-light">GitHub Light</option>
+              <option value="one-dark">One Dark</option>
               <option value="dracula">Dracula</option>
               <option value="solarized-light">Solarized Light</option>
               <option value="solarized-dark">Solarized Dark</option>

@@ -98,46 +98,26 @@ export const MermaidSvg: React.FC<{ code: string; isDark?: boolean }> = ({ code,
 interface DiagramCellProps {
   value: string;
   codeTheme: CodeTheme;
-  isDark: boolean;
   onChange: (value: string) => void;
+  onNavigateEdge?: (direction: 'up' | 'down') => void;
 }
 
 export const DiagramCell: React.FC<DiagramCellProps> = ({
   value,
   codeTheme,
-  isDark,
   onChange,
+  onNavigateEdge,
 }) => {
   return (
-    <div>
-      <div className="richtext-toolbar" style={{ gap: 6 }}>
-        <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600 }}>
-          Templates:
-        </span>
-        {DIAGRAM_TEMPLATES.map((tpl) => (
-          <button
-            key={tpl.label}
-            type="button"
-            className="btn btn-sm"
-            onClick={() => onChange(tpl.code)}
-          >
-            {tpl.label}
-          </button>
-        ))}
-      </div>
-      <CodeMirrorBox
-        value={value}
-        language="plaintext"
-        theme={codeTheme}
-        showLineNumbers
-        minHeight={96}
-        placeholder="flowchart LR&#10;  A --> B"
-        onChange={onChange}
-      />
-      <div className="diagram-rendered">
-        <MermaidSvg code={value} isDark={isDark} />
-      </div>
-    </div>
+    <CodeMirrorBox
+      value={value}
+      language="plaintext"
+      theme={codeTheme}
+      showLineNumbers
+      placeholder="flowchart LR&#10;  A --> B"
+      onChange={onChange}
+      onNavigateEdge={onNavigateEdge}
+    />
   );
 };
 

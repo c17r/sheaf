@@ -240,8 +240,19 @@ const solarizedDarkTheme = [
   ),
 ];
 
-export function getCodeThemeExtension(theme: CodeTheme): Extension {
-  switch (theme) {
+export function resolveCodeTheme(
+  theme: CodeTheme,
+  isDark: boolean
+): Exclude<CodeTheme, 'auto'> {
+  if (theme === 'auto') {
+    return isDark ? 'one-dark' : 'github-light';
+  }
+  return theme;
+}
+
+export function getCodeThemeExtension(theme: CodeTheme, isDark = false): Extension {
+  const resolved = resolveCodeTheme(theme, isDark);
+  switch (resolved) {
     case 'github-light':
       return githubLightTheme;
     case 'dracula':

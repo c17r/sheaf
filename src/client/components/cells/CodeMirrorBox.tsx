@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, indentOnInput } from '@codemirror/language';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
 import {
   EditorView,
   highlightActiveLine,
@@ -23,6 +23,7 @@ interface CodeMirrorBoxProps {
   minHeight?: number;
   onChange?: (value: string) => void;
   onFocus?: () => void;
+  onNavigateEdge?: (direction: 'up' | 'down') => void;
 }
 
 export const CodeMirrorBox: React.FC<CodeMirrorBoxProps> = ({
@@ -32,9 +33,10 @@ export const CodeMirrorBox: React.FC<CodeMirrorBoxProps> = ({
   placeholder,
   showLineNumbers = true,
   readOnly = false,
-  minHeight = 96,
+  minHeight,
   onChange,
   onFocus,
+  onNavigateEdge,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -42,9 +44,11 @@ export const CodeMirrorBox: React.FC<CodeMirrorBoxProps> = ({
   const themeCompartment = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onFocusRef = useRef(onFocus);
+  const onNavigateEdgeRef = useRef(onNavigateEdge);
 
   onChangeRef.current = onChange;
   onFocusRef.current = onFocus;
+  onNavigateEdgeRef.current = onNavigateEdge;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -55,11 +59,11 @@ export const CodeMirrorBox: React.FC<CodeMirrorBoxProps> = ({
       langCompartment.current.of([]),
       themeCompartment.current.of(getCodeThemeExtension(theme)),
       EditorView.theme({
-        '&': { minHeight: readOnly ? 'auto' : `${minHeight}px` },
-        '.cm-scroller': { minHeight: readOnly ? 'auto' : `${minHeight}px` },
+        '&': { minHeight: minHeight ? `${minHeight}px` : 'auto' },
+        '.cm-scroller': { minHeight: minHeight ? `${minHeight}px` : 'auto' },
+        '.cm-content': { padding: '8px 0' },
         ...(readOnly
           ? {
-              '.cm-content': { padding: '10px 0' },
               '.cm-cursor, .cm-dropCursor': { display: 'none !important' },
             }
           : {}),
@@ -74,6 +78,32 @@ export const CodeMirrorBox: React.FC<CodeMirrorBoxProps> = ({
         indentOnInput(),
         bracketMatching(),
         highlightActiveLine(),
+        Prec.highest(
+          keymap.of([
+            {
+              key: 'ArrowUp',
+              run: (view) => {
+                const sel = view.state.selection.main;
+                if (sel.empty && sel.head === 0 && onNavigateEdgeRef.current) {
+                  onNavigateEdgeRef.current('up');
+                  return true;
+                }
+                return false;
+              },
+            },
+            {
+              key: 'ArrowDown',
+              run: (view) => {
+                const sel = view.state.selection.main;
+                if (sel.empty && sel.head === view.state.doc.length && onNavigateEdgeRef.current) {
+                  onNavigateEdgeRef.current('down');
+                  return true;
+                }
+                return false;
+              },
+            },
+          ])
+        ),
         keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {

@@ -7,6 +7,7 @@ interface CodeCellProps {
   language: string;
   codeTheme: CodeTheme;
   onChange: (value: string) => void;
+  onNavigateEdge?: (direction: 'up' | 'down') => void;
 }
 
 export const CodeCell: React.FC<CodeCellProps> = ({
@@ -14,6 +15,7 @@ export const CodeCell: React.FC<CodeCellProps> = ({
   language,
   codeTheme,
   onChange,
+  onNavigateEdge,
 }) => {
   return (
     <CodeMirrorBox
@@ -21,9 +23,9 @@ export const CodeCell: React.FC<CodeCellProps> = ({
       language={language || 'javascript'}
       theme={codeTheme}
       showLineNumbers
-      minHeight={100}
       placeholder="// Write code here..."
       onChange={onChange}
+      onNavigateEdge={onNavigateEdge}
     />
   );
 };

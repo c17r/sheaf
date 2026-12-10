@@ -8,7 +8,13 @@ export type SortField = 'updated_at' | 'created_at' | 'title';
 export type SortDirection = 'asc' | 'desc';
 
 export type AppTheme = 'light' | 'dark' | 'system';
-export type CodeTheme = 'one-dark' | 'github-light' | 'dracula' | 'solarized-light' | 'solarized-dark';
+export type CodeTheme =
+  | 'auto'
+  | 'one-dark'
+  | 'github-light'
+  | 'dracula'
+  | 'solarized-light'
+  | 'solarized-dark';
 
 export interface LibraryInfo {
   isOpen: boolean;
@@ -31,6 +37,7 @@ export interface RecentLibrary {
 export interface AppSettings {
   theme: AppTheme;
   codeTheme: CodeTheme;
+  codeThemeExplicit?: boolean;
   fontSize: number;
   codeFontSize: number;
   plainTasksDateFormat: string;

@@ -1,12 +1,5 @@
 import React from 'react';
-import {
-  ArrowDown,
-  ArrowUp,
-  Copy,
-  GripVertical,
-  Plus,
-  Trash2,
-} from 'lucide-react';
+import { GripVertical } from 'lucide-react';
 import type { Cell, CellType } from '../../../shared/types';
 
 export const CELL_TYPE_LABELS: Record<CellType, string> = {
@@ -21,14 +14,9 @@ export const CELL_TYPE_LABELS: Record<CellType, string> = {
 interface CellWrapperProps {
   cell: Cell;
   index: number;
-  total: number;
-  headerExtra?: React.ReactNode;
-  onChangeType: (nextType: CellType) => void;
-  onMoveUp: () => void;
-  onMoveDown: () => void;
-  onDuplicate: () => void;
+  isActive: boolean;
+  onActivate: () => void;
   onInsertBelow: () => void;
-  onDelete: () => void;
   onDragStart: (index: number) => void;
   onDragOver: (e: React.DragEvent, index: number) => void;
   onDrop: (index: number) => void;
@@ -38,14 +26,9 @@ interface CellWrapperProps {
 export const CellWrapper: React.FC<CellWrapperProps> = ({
   cell,
   index,
-  total,
-  headerExtra,
-  onChangeType,
-  onMoveUp,
-  onMoveDown,
-  onDuplicate,
+  isActive,
+  onActivate,
   onInsertBelow,
-  onDelete,
   onDragStart,
   onDragOver,
   onDrop,
@@ -53,82 +36,28 @@ export const CellWrapper: React.FC<CellWrapperProps> = ({
 }) => {
   return (
     <div
-      className={`cell-card cell-type-${cell.type}`}
+      className={`cell-card cell-type-${cell.type}${isActive ? ' focused' : ''}`}
       data-cell-id={cell.id}
+      onMouseDownCapture={onActivate}
+      onFocusCapture={onActivate}
+      onKeyDownCapture={(e) => {
+        if (e.key === 'Enter' && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          onInsertBelow();
+        }
+      }}
       onDragOver={(e) => onDragOver(e, index)}
       onDrop={() => onDrop(index)}
     >
-      <div className="cell-header">
-        <div className="cell-header-left">
-          <span
-            className="cell-drag-handle"
-            draggable
-            onDragStart={() => onDragStart(index)}
-            title="Drag to reorder cell"
-          >
-            <GripVertical size={14} />
-          </span>
-          <select
-            className="cell-type-select"
-            value={cell.type}
-            onChange={(e) => onChangeType(e.target.value as CellType)}
-            aria-label="Cell type"
-          >
-            {(Object.keys(CELL_TYPE_LABELS) as CellType[]).map((t) => (
-              <option key={t} value={t}>
-                {CELL_TYPE_LABELS[t]}
-              </option>
-            ))}
-          </select>
-          {headerExtra}
-        </div>
-        <div className="cell-header-right">
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onMoveUp}
-            disabled={index === 0}
-            title="Move cell up"
-            style={{ opacity: index === 0 ? 0.35 : 1 }}
-          >
-            <ArrowUp size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onMoveDown}
-            disabled={index === total - 1}
-            title="Move cell down"
-            style={{ opacity: index === total - 1 ? 0.35 : 1 }}
-          >
-            <ArrowDown size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onInsertBelow}
-            title="Insert cell below"
-          >
-            <Plus size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onDuplicate}
-            title="Duplicate cell"
-          >
-            <Copy size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn danger"
-            onClick={onDelete}
-            title="Delete cell"
-          >
-            <Trash2 size={13} />
-          </button>
-        </div>
-      </div>
+      <span
+        className="cell-grip-float"
+        draggable
+        onDragStart={() => onDragStart(index)}
+        title="Drag to reorder cell"
+      >
+        <GripVertical size={13} />
+      </span>
       <div className="cell-body">{children}</div>
     </div>
   );
