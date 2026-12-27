@@ -1,0 +1,1108 @@
+/// The PlainTasks engine: parsing, statistics, toggling, archiving, Tab completion and
+/// relative dates for To Do cells (Sublime Text PlainTasks syntax). Pure: callers pass `now`.
+namespace sheaf.tasks
+
+pub const PENDING: str = "☐"
+pub const DONE: str = "✔"
+pub const CANCELLED: str = "✘"
+pub const ARCHIVE_SEPARATOR: str = "＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿"
+pub const SECTION_SEPARATOR: str = "--- ✄ -----------------------"
+
+@derive(Copy, Eq, Show)
+pub enum Status { Pending, Done, Cancelled }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Project, Task, Note, Blank, ArchiveHeader }
+
+@derive(Copy, Eq, Show)
+pub enum Priority { Critical, High, Low }
+
+/// `@name` or `@name(value)`; `name` is lowercase.
+@derive(Eq, Show)
+pub struct Tag {
+    name: str
+    value: Option<str> = .None
+    raw: str
+}
+
+/// One parsed line of a To Do document.
+@derive(Show)
+pub struct Line {
+    index: u64
+    raw: str
+    indent: u64
+    kind: Kind
+    status: Option<Status> = .None
+    text: str = ""
+    project_path: Vec<str> = []
+    tags: Vec<Tag> = []
+    /// `YYYY-MM-DD` when the `@due(...)` value parses.
+    due_date: Option<str> = .None
+    is_overdue: bool = false
+    is_due_today: bool = false
+    priority: Option<Priority> = .None
+    is_today: bool = false
+    in_archive: bool = false
+    urls: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProjectStats {
+    line: u64
+    indent: u64
+    end_line: u64
+    total: u64
+    pending: u64
+    done: u64
+    cancelled: u64
+    in_archive: bool
+}
+
+@derive(Eq, Show)
+pub struct TagCount { name: str, count: u64 }
+
+@derive(Show)
+pub struct Stats {
+    total: u64 = 0
+    pending: u64 = 0
+    done: u64 = 0
+    cancelled: u64 = 0
+    overdue: u64 = 0
+    today: u64 = 0
+    tags: Vec<TagCount> = []
+    projects: Vec<ProjectStats> = []
+    project_names: Vec<str> = []
+}
+
+// ---------------------------------------------------------------- local date and time
+
+/// A local wall-clock minute. Fields may be normalized with `Moment.of`.
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64 = 0
+    minute: i64 = 0
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { std.i64.div_floor(a, b) }
+priv fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+/// Days since 1970-01-01 (proleptic Gregorian).
+pub fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    (y, m, d)
+}
+
+/// Builds a moment the way JavaScript's `new Date(y, m - 1, d, h, mi)` does: out-of-range
+/// months, days, hours and minutes roll over into the next unit.
+pub fn Moment.of(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Moment {
+    let m0 = month - 1
+    let y = year + floor_div(m0, 12)
+    let m = floor_mod(m0, 12) + 1
+    let days = days_from_civil(y, m, 1) + day - 1
+    Moment.from_minutes(days * 1440 + hour * 60 + minute)
+}
+
+pub fn Moment.from_minutes(total: i64) -> Moment {
+    let days = floor_div(total, 1440)
+    let rem = total - days * 1440
+    let (y, m, d) = civil_from_days(days)
+    Moment { year: y, month: m, day: d, hour: rem / 60, minute: rem % 60 }
+}
+
+pub fn Moment.days(t: Moment) -> i64 { days_from_civil(t.year, t.month, t.day) }
+
+pub fn Moment.minutes(t: Moment) -> i64 { t.days() * 1440 + t.hour * 60 + t.minute }
+
+/// Midnight of the same day.
+pub fn Moment.date_only(t: Moment) -> Moment { Moment { year: t.year, month: t.month, day: t.day } }
+
+/// 0 is Sunday.
+pub fn Moment.weekday(t: Moment) -> i64 { floor_mod(t.days() + 4, 7) }
+
+pub fn Moment.add_days(t: Moment, n: i64) -> Moment { Moment.of(t.year, t.month, t.day + n, t.hour, t.minute) }
+
+pub fn Moment.add_months(t: Moment, n: i64) -> Moment { Moment.of(t.year, t.month + n, t.day, t.hour, t.minute) }
+
+/// The current local time from the system clock.
+pub fn now() -> Moment needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(t) ?? 0
+    let secs = floor_div(t.ns, 1_000_000_000) + off
+    Moment.from_minutes(floor_div(secs, 60))
+}
+
+/// Local time for a Unix-epoch millisecond value.
+pub fn moment_of_ms(ms: i64) -> Moment needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms * 1_000_000 }
+    let off = std.sys.Clock.zone_offset(t) ?? 0
+    Moment.from_minutes(floor_div(floor_div(ms, 1000) + off, 60))
+}
+
+pub fn pad2(n: i64) -> str { if n >= 0 && n < 10 { "0$n" } else { "$n" } }
+
+pub fn format_ymd(t: Moment) -> str { "${t.year}-${pad2(t.month)}-${pad2(t.day)}" }
+
+pub fn format_timestamp(t: Moment) -> str { "${format_ymd(t)} ${pad2(t.hour)}:${pad2(t.minute)}" }
+
+// ---------------------------------------------------------------- small text helpers
+
+pub fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_name(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-'
+}
+
+/// Whether `s` holds `pat` at byte `at`.
+pub fn has_at(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() { return false }
+    for i in 0..pat.len() {
+        if s.byte(at + i) != pat.byte(i) { return false }
+    }
+    true
+}
+
+/// Case-insensitive (ASCII) `has_at`.
+priv fn has_at_ci(s: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > s.len() { return false }
+    for i in 0..pat.len() {
+        if std.text.ascii_lower(s.byte(at + i)) != std.text.ascii_lower(pat.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn lead_ws_len(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+pub fn leading_whitespace(raw: str) -> str { raw[0..lead_ws_len(raw)].clone() }
+
+/// Spaces count one column, tabs two.
+pub fn indent_width(raw: str) -> u64 {
+    let w: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' { w += 1 } else if b == '\t' { w += 2 } else { break }
+    }
+    w
+}
+
+priv fn trim_ws(s: str) -> str {
+    let a = lead_ws_len(s)
+    let b = s.len()
+    while b > a && is_ws(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let b = s.len()
+    while b > 0 && is_ws(s.byte(b - 1)) { b -= 1 }
+    s[0..b].clone()
+}
+
+/// Splits on `\n`, dropping a `\r` before each break (like `/\r?\n/`).
+pub fn split_lines(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..content.len() {
+        if content.byte(i) == '\n' {
+            let end = if i > start && content.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(content[start..end].clone())
+            start = i + 1
+        }
+    }
+    out.push(content[start..content.len()].clone())
+    out
+}
+
+pub fn join_lines(lines: [str]) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn parse_uint(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let v: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_digit(b) { return .None }
+        if v > 100_000_000 { return .None }
+        v = v * 10 + (b - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// Reads a run of digits at `at`; returns its value and end.
+priv fn digits_at(s: str, at: u64) -> (i64, u64) {
+    let v: i64 = 0
+    let i = at
+    while i < s.len() && is_digit(s.byte(i)) && i - at < 10 {
+        v = v * 10 + (s.byte(i) - '0').to_i64()
+        i += 1
+    }
+    (v, i)
+}
+
+// ---------------------------------------------------------------- line classification
+
+/// The marker at the start of a task line and the body after it.
+priv fn match_task(raw: str) -> Option<(Status, str)> {
+    let i = lead_ws_len(raw)
+    let markers: [(str, Status); 11] = [
+        ("✔", Status.Done), ("✓", Status.Done), ("[x]", Status.Done), ("[X]", Status.Done),
+        ("✘", Status.Cancelled), ("×", Status.Cancelled), ("[-]", Status.Cancelled),
+        ("☐", Status.Pending), ("-", Status.Pending), ("*", Status.Pending), ("[ ]", Status.Pending),
+    ]
+    let len: u64 = 0
+    let status = Status.Pending
+    let found = false
+    for m in markers {
+        if has_at(raw, i, m.0) {
+            len = m.0.len()
+            status = m.1
+            found = true
+            break
+        }
+    }
+    // `[\s]` also accepts a tab inside the brackets.
+    if !found && has_at(raw, i, "[") && i + 2 < raw.len() && is_ws(raw.byte(i + 1)) && raw.byte(i + 2) == ']' {
+        len = 3
+        status = Status.Pending
+        found = true
+    }
+    if !found { return .None }
+    let j = i + len
+    if j == raw.len() { return .Some((status, "")) }
+    if !is_ws(raw.byte(j)) {
+        // `☐x` is not a task, but an all-whitespace tail still is.
+        return .None
+    }
+    let k = j
+    while k < raw.len() && is_ws(raw.byte(k)) { k += 1 }
+    .Some((status, raw[k..raw.len()].clone()))
+}
+
+pub fn is_archive_header(raw: str) -> bool {
+    std.text.ascii_lower_str(trim_ws(raw)) == "archive:"
+}
+
+pub fn is_archive_separator(raw: str) -> bool {
+    let t = trim_ws(raw)
+    if t.is_empty() { return false }
+    // /^[＿_─-]{3,}$/
+    let n: u64 = 0
+    let i: u64 = 0
+    let all = true
+    while i < t.len() {
+        if has_at(t, i, "＿") { i += 3 } else if has_at(t, i, "─") { i += 3 } else if t.byte(i) == '_' || t.byte(i) == '-' { i += 1 } else { all = false; break }
+        n += 1
+    }
+    if all && n >= 3 { return true }
+    // /^---\s*✄\s*-+$/
+    if !has_at(t, 0, "---") { return false }
+    let j: u64 = 3
+    while j < t.len() && is_ws(t.byte(j)) { j += 1 }
+    if !has_at(t, j, "✄") { return false }
+    j += 3
+    while j < t.len() && is_ws(t.byte(j)) { j += 1 }
+    if j == t.len() { return false }
+    while j < t.len() { if t.byte(j) != '-' { return false }; j += 1 }
+    true
+}
+
+/// Removes trailing ` @tag` / ` @tag(value)` groups (each needs whitespace before the `@`).
+priv fn strip_trailing_tags(s0: str) -> str {
+    let s = s0.clone()
+    let stripped_any = false
+    loop {
+        let t = trim_end_ws(s)
+        let end = t.len()
+        if end == 0 { break }
+        let name_end = end
+        if t.byte(end - 1) == ')' {
+            // The '(' right after the name: no ')' may sit between it and the end.
+            let p = end - 1
+            let open: Option<u64> = .None
+            while p > 0 {
+                p -= 1
+                let b = t.byte(p)
+                if b == ')' { break }
+                if b == '(' { open = .Some(p) }
+            }
+            let .Some(op) = open else { break }
+            // Take the leftmost '(' whose prefix ends in `@name`; scan forward from it.
+            let q = op
+            let ok = false
+            while q < end - 1 {
+                if t.byte(q) == '(' && q > 0 && is_name(t.byte(q - 1)) {
+                    let k = q
+                    while k > 0 && is_name(t.byte(k - 1)) { k -= 1 }
+                    if k > 0 && t.byte(k - 1) == '@' && k - 1 > 0 && is_ws(t.byte(k - 2)) {
+                        name_end = q
+                        ok = true
+                        break
+                    }
+                }
+                q += 1
+            }
+            if !ok { break }
+        }
+        let k = name_end
+        while k > 0 && is_name(t.byte(k - 1)) { k -= 1 }
+        if k == name_end || k == 0 || t.byte(k - 1) != '@' { break }
+        let at = k - 1
+        if at == 0 || !is_ws(t.byte(at - 1)) { break }
+        let w = at
+        while w > 0 && is_ws(t.byte(w - 1)) { w -= 1 }
+        s = t[0..w].clone()
+        stripped_any = true
+    }
+    if stripped_any { trim_end_ws(s) } else { s0.clone() }
+}
+
+pub fn is_project_line(raw: str) -> bool {
+    let trimmed = trim_ws(raw)
+    if trimmed.is_empty() || is_archive_header(raw) || is_archive_separator(raw) { return false }
+    if match_task(raw) is .Some(_) { return false }
+    let base = strip_trailing_tags(trimmed)
+    if !base.ends_with(":") { return false }
+    let lower = std.text.ascii_lower_str(base)
+    if lower == "http:" || lower == "https:" { return false }
+    base.len() > 1
+}
+
+/// Tags preceded by the start of text or whitespace.
+pub fn extract_tags(text: str) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    let i: u64 = 0
+    let last_end: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '@' && (i == 0 || (i - 1 >= last_end && is_ws(text.byte(i - 1)))) {
+            let j = i + 1
+            while j < text.len() && is_name(text.byte(j)) { j += 1 }
+            if j > i + 1 {
+                let name = std.text.ascii_lower_str(text[i + 1..j].clone())
+                let end = j
+                let value: Option<str> = .None
+                if j < text.len() && text.byte(j) == '(' {
+                    let k = j + 1
+                    while k < text.len() && text.byte(k) != ')' { k += 1 }
+                    if k < text.len() {
+                        value = .Some(trim_ws(text[j + 1..k].clone()))
+                        end = k + 1
+                    }
+                }
+                out.push(Tag { name, value, raw: text[i..end].clone() })
+                last_end = end
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn extract_urls(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let after = if has_at(text, i, "https://") { i + 8 } else if has_at(text, i, "http://") { i + 7 } else { 0 }
+        if after > 0 {
+            let j = after
+            while j < text.len() {
+                let b = text.byte(j)
+                if is_ws(b) || b == ')' || b == '>' || b == '"' || b == '\'' { break }
+                j += 1
+            }
+            if j > after {
+                out.push(text[i..j].clone())
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn tag_value(tags: [Tag], name: str) -> Option<str> {
+    for t in tags {
+        if t.name == name && t.value is .Some(v) && !v.is_empty() { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn has_tag(tags: [Tag], name: str) -> bool {
+    for t in tags { if t.name == name { return true } }
+    false
+}
+
+// ---------------------------------------------------------------- relative dates
+
+priv fn weekday_index(s: str) -> Option<i64> {
+    match s {
+        "sun" | "sunday" => .Some(0)
+        "mon" | "monday" => .Some(1)
+        "tue" | "tues" | "tuesday" => .Some(2)
+        "wed" | "wednesday" => .Some(3)
+        "thu" | "thur" | "thurs" | "thursday" => .Some(4)
+        "fri" | "friday" => .Some(5)
+        "sat" | "saturday" => .Some(6)
+        _ => .None
+    }
+}
+
+priv fn ymd_of(y: i64, m: i64, d: i64) -> Option<str> {
+    if m >= 1 && m <= 12 && d >= 1 && d <= 31 { .Some("$y-${pad2(m)}-${pad2(d)}") } else { .None }
+}
+
+/// Resolves PlainTasks date shorthand to `YYYY-MM-DD`: `+N`/`+Nd`/`+Nw`/`+Nm`/`+Ny` (or `-`),
+/// `today`, `tomorrow`, `yesterday`, a day of the month, a weekday name, or an explicit
+/// `YYYY-MM-DD` / `YY-MM-DD` date (an `HH:MM` after a full date is allowed and dropped).
+pub fn resolve_relative_date(expr: str, now: Moment) -> Option<str> {
+    let s = std.text.ascii_lower_str(trim_ws(expr))
+    if s.is_empty() { return .None }
+    let base = now.date_only()
+    if s == "today" || s == "tod" { return .Some(format_ymd(base)) }
+    if s == "tomorrow" || s == "tom" { return .Some(format_ymd(base.add_days(1))) }
+    if s == "yesterday" { return .Some(format_ymd(base.add_days(-1))) }
+
+    // ^([+-]\d+)\s*([dwmy]?)$
+    if s.byte(0) == '+' || s.byte(0) == '-' {
+        let (n, end) = digits_at(s, 1)
+        if end > 1 {
+            let k = end
+            while k < s.len() && is_ws(s.byte(k)) { k += 1 }
+            let unit: u8 = if k == s.len() { 'd' } else if k + 1 == s.len() { s.byte(k) } else { 0 }
+            let amount = if s.byte(0) == '-' { 0 - n } else { n }
+            let r: Option<Moment> = match unit {
+                'd' => .Some(base.add_days(amount))
+                'w' => .Some(base.add_days(amount * 7))
+                'm' => .Some(base.add_months(amount))
+                'y' => .Some(base.add_months(amount * 12))
+                _ => .None
+            }
+            if r is .Some(m) { return .Some(format_ymd(m)) }
+        }
+    }
+
+    if s.len() <= 2 && parse_uint(s) is .Some(day) {
+        if day >= 1 && day <= 31 {
+            let cand = Moment.of(base.year, base.month, day, 0, 0)
+            let picked = if cand.days() < base.days() { cand.add_months(1) } else { cand }
+            return .Some(format_ymd(picked))
+        }
+    }
+
+    if weekday_index(s) is .Some(target) {
+        let diff = floor_mod(target - base.weekday() + 7, 7)
+        return .Some(format_ymd(base.add_days(if diff == 0 { 7 } else { diff })))
+    }
+
+    // YYYY-MM-DD (optional HH:MM) and YY-MM-DD
+    let (y, ye) = digits_at(s, 0)
+    let ylen = ye
+    if (ylen == 4 || ylen == 2) && ye < s.len() && s.byte(ye) == '-' {
+        let (m, me) = digits_at(s, ye + 1)
+        if me - (ye + 1) >= 1 && me - (ye + 1) <= 2 && me < s.len() && s.byte(me) == '-' {
+            let (d, de) = digits_at(s, me + 1)
+            if de - (me + 1) >= 1 && de - (me + 1) <= 2 {
+                if de == s.len() {
+                    return if ylen == 4 { ymd_of(y, m, d) } else { ymd_of(2000 + y, m, d) }
+                }
+                if ylen == 4 && is_ws(s.byte(de)) {
+                    let k = de
+                    while k < s.len() && is_ws(s.byte(k)) { k += 1 }
+                    let (_h, he) = digits_at(s, k)
+                    if he - k >= 1 && he - k <= 2 && he < s.len() && s.byte(he) == ':' {
+                        let (_mi, mie) = digits_at(s, he + 1)
+                        if mie - (he + 1) == 2 && mie == s.len() { return ymd_of(y, m, d) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `YYYY-MM-DD HH:MM` exactly (two-digit time parts).
+priv fn is_full_stamp(s: str) -> bool {
+    if s.len() < 16 { return false }
+    let (_y, ye) = digits_at(s, 0)
+    if ye != 4 || s.byte(4) != '-' { return false }
+    let (_m, me) = digits_at(s, 5)
+    if me != 7 || s.byte(7) != '-' { return false }
+    let (_d, de) = digits_at(s, 8)
+    if de != 10 || !is_ws(s.byte(10)) { return false }
+    let k: u64 = 10
+    while k < s.len() && is_ws(s.byte(k)) { k += 1 }
+    let (_h, he) = digits_at(s, k)
+    if he - k != 2 || he >= s.len() || s.byte(he) != ':' { return false }
+    let (_mi, mie) = digits_at(s, he + 1)
+    mie - (he + 1) == 2 && mie == s.len()
+}
+
+/// Expands shorthand inside `@due(...)`, `@started(...)` and `@created(...)`.
+pub fn expand_dates(content: str, now: Moment) -> str {
+    let out = ""
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '@' {
+            let names: [str; 3] = ["due", "started", "created"]
+            let hit = false
+            for name in names {
+                let p = i + 1 + name.len()
+                if has_at_ci(content, i + 1, name) && p < content.len() && content.byte(p) == '(' {
+                    let k = p + 1
+                    while k < content.len() && content.byte(k) != ')' { k += 1 }
+                    if k < content.len() && k > p + 1 {
+                        let inner = trim_ws(content[p + 1..k].clone())
+                        if !is_full_stamp(inner) && resolve_relative_date(inner, now) is .Some(r) {
+                            out.push(content[copied..i])
+                            out.push("@$name($r)")
+                            copied = k + 1
+                        }
+                        i = k + 1
+                        hit = true
+                        break
+                    }
+                }
+            }
+            if hit { continue }
+        }
+        i += 1
+    }
+    out.push(content[copied..content.len()])
+    out
+}
+
+// ---------------------------------------------------------------- parsing
+
+priv fn path_of(stack: [(str, u64)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in stack { out.push(p.0.clone()) }
+    out
+}
+
+pub fn parse(content: str, now: Moment) -> Vec<Line> {
+    let raws = split_lines(content)
+    let today = format_ymd(now)
+    let out: Vec<Line> = []
+    let stack: Vec<(str, u64)> = []
+    let in_archive = false
+    for i in 0..raws.len() {
+        let raw = raws[i].clone()
+        let trimmed = trim_ws(raw)
+        let indent = indent_width(raw)
+        if trimmed.is_empty() {
+            out.push(Line { index: i, raw, indent, kind: .Blank, project_path: path_of(stack), in_archive })
+            continue
+        }
+        if is_archive_header(raw) {
+            in_archive = true
+            stack.clear()
+            out.push(Line { index: i, raw, indent, kind: .ArchiveHeader, text: "Archive", project_path: ["Archive"], in_archive: true })
+            continue
+        }
+        if match_task(raw) is .Some((status, body)) {
+            while !stack.is_empty() && stack[stack.len() - 1].1 > indent { stack.truncate(stack.len() - 1) }
+            let tags = extract_tags(body)
+            let urls = extract_urls(body)
+            let due: Option<str> = if tag_value(tags, "due") is .Some(v) { resolve_relative_date(v, now) } else { .None }
+            let is_overdue = status == Status.Pending && due is .Some(d) && std.text.cmp(d, today) is .Less
+            let is_due_today = due is .Some(d2) && d2 == today
+            let priority: Option<Priority> = if has_tag(tags, "critical") { .Some(Priority.Critical) }
+                else if has_tag(tags, "high") { .Some(Priority.High) }
+                else if has_tag(tags, "low") { .Some(Priority.Low) }
+                else { .None }
+            let is_today = has_tag(tags, "today") || is_due_today
+            let path: Vec<str> = if in_archive { ["Archive"] } else { path_of(stack) }
+            out.push(Line {
+                index: i, raw, indent, kind: .Task, status: .Some(status), text: body
+                project_path: path, tags, due_date: due, is_overdue, is_due_today, priority, is_today
+                in_archive, urls
+            })
+            continue
+        }
+        if is_project_line(raw) {
+            while !stack.is_empty() && stack[stack.len() - 1].1 >= indent { stack.truncate(stack.len() - 1) }
+            let tags = extract_tags(trimmed)
+            let base = strip_trailing_tags(trimmed)
+            let name = trim_ws(if base.ends_with(":") { base[0..base.len() - 1].clone() } else { base })
+            if !in_archive { stack.push((name.clone(), indent)) }
+            let path: Vec<str> = if in_archive { ["Archive", name.clone()] } else { path_of(stack) }
+            out.push(Line { index: i, raw, indent, kind: .Project, text: name, project_path: path, tags, in_archive, urls: extract_urls(trimmed) })
+            continue
+        }
+        let path: Vec<str> = if in_archive { ["Archive"] } else { path_of(stack) }
+        out.push(Line {
+            index: i, raw, indent, kind: .Note, text: trimmed.clone(), project_path: path
+            tags: extract_tags(trimmed), in_archive, urls: extract_urls(trimmed)
+        })
+    }
+    out
+}
+
+pub fn stats(content: str, now: Moment) -> Stats {
+    let lines = parse(content, now)
+    let st = Stats {}
+    let counts: Map<str, u64> = Map.new()
+    for line in lines {
+        if line.kind != Kind.Task { continue }
+        st.total += 1
+        match line.status {
+            .Some(Status.Pending) => st.pending += 1
+            .Some(Status.Done) => st.done += 1
+            .Some(Status.Cancelled) => st.cancelled += 1
+            .None => ()
+        }
+        if line.is_overdue { st.overdue += 1 }
+        if line.is_today && line.status == .Some(Status.Pending) { st.today += 1 }
+        let seen: Set<str> = Set.new()
+        for t in line.tags {
+            if seen.insert(t.name.clone()) {
+                let c = counts.lookup(t.name) ?? 0
+                counts.insert(t.name.clone(), c + 1)
+            }
+        }
+    }
+    for i in 0..lines.len() {
+        let line = lines.get_cloned(i) ?? Line { index: 0, raw: "", indent: 0, kind: .Blank }
+        if line.kind != Kind.Project && line.kind != Kind.ArchiveHeader { continue }
+        let end = lines.len() - 1
+        for j in i + 1..lines.len() {
+            let next = lines.get_view(j)
+            let .Some(nx) = next else { break }
+            if line.kind != Kind.ArchiveHeader && (nx.kind == Kind.ArchiveHeader || is_archive_separator(nx.raw)) {
+                end = j - 1
+                break
+            }
+            if nx.kind == Kind.Project && nx.indent <= line.indent {
+                end = j - 1
+                break
+            }
+        }
+        while end > i && lines[end].kind == Kind.Blank { end -= 1 }
+        let p = ProjectStats { line: i, indent: line.indent, end_line: end, total: 0, pending: 0, done: 0, cancelled: 0, in_archive: line.in_archive }
+        for k in i + 1..end + 1 {
+            if lines[k].kind == Kind.Task {
+                p.total += 1
+                match lines[k].status {
+                    .Some(Status.Pending) => p.pending += 1
+                    .Some(Status.Done) => p.done += 1
+                    .Some(Status.Cancelled) => p.cancelled += 1
+                    .None => ()
+                }
+            }
+        }
+        st.projects.push(p)
+        st.project_names.push(line.text.clone())
+    }
+    counts.for_each { name, count => st.tags.push(TagCount { name: name.clone(), count }) }
+    st.tags.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) } else { std.text.cmp(a.name, b.name) }
+    }
+    st
+}
+
+// ---------------------------------------------------------------- toggling
+
+/// Removes every `@name` / `@name(...)` with the whitespace before it (case-insensitive).
+priv fn remove_tag_all(text: str, name: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '@' && has_at_ci(text, i + 1, name) {
+            let end = i + 1 + name.len()
+            if end < text.len() && text.byte(end) == '(' {
+                let k = end + 1
+                while k < text.len() && text.byte(k) != ')' { k += 1 }
+                if k < text.len() { end = k + 1 }
+            }
+            let start = i
+            while start > copied && is_ws(text.byte(start - 1)) { start -= 1 }
+            out.push(text[copied..start])
+            copied = end
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out.push(text[copied..text.len()])
+    out
+}
+
+priv fn strip_status_tags(text: str) -> str {
+    let t = remove_tag_all(text, "done")
+    let t2 = remove_tag_all(t, "cancelled")
+    let t3 = remove_tag_all(t2, "lasted")
+    let t4 = remove_tag_all(t3, "wasted")
+    trim_end_ws(t4)
+}
+
+/// Minutes since the epoch for `YY(YY)-M-D[ H:MM]`.
+priv fn parse_datetime_minutes(raw: str) -> Option<i64> {
+    let s = trim_ws(raw)
+    let (y0, ye) = digits_at(s, 0)
+    if ye < 2 || ye > 4 || ye >= s.len() || s.byte(ye) != '-' { return .None }
+    let (mo, me) = digits_at(s, ye + 1)
+    if me - (ye + 1) < 1 || me - (ye + 1) > 2 || me >= s.len() || s.byte(me) != '-' { return .None }
+    let (d, de) = digits_at(s, me + 1)
+    if de - (me + 1) < 1 || de - (me + 1) > 2 { return .None }
+    let y = if y0 < 100 { y0 + 2000 } else { y0 }
+    if de == s.len() { return .Some(Moment.of(y, mo, d, 0, 0).minutes()) }
+    if !is_ws(s.byte(de)) { return .None }
+    let k = de
+    while k < s.len() && is_ws(s.byte(k)) { k += 1 }
+    let (h, he) = digits_at(s, k)
+    if he - k < 1 || he - k > 2 || he >= s.len() || s.byte(he) != ':' { return .None }
+    let (mi, mie) = digits_at(s, he + 1)
+    if mie - (he + 1) != 2 || mie != s.len() { return .None }
+    .Some(Moment.of(y, mo, d, h, mi).minutes())
+}
+
+priv fn format_duration(total_minutes: i64) -> str {
+    if total_minutes < 1 { return "<1m" }
+    let days = total_minutes / 1440
+    let hours = (total_minutes % 1440) / 60
+    let mins = total_minutes % 60
+    let out = ""
+    if days > 0 { out.push("${days}d") }
+    if hours > 0 { out.push("${hours}h") }
+    if mins > 0 { out.push("${mins}m") }
+    if out.is_empty() { "<1m" } else { out }
+}
+
+priv fn elapsed_tag(tags: [Tag], now: Moment, name: str) -> str {
+    let .Some(sv) = tag_value(tags, "started") else { return "" }
+    let .Some(start) = parse_datetime_minutes(sv) else { return "" }
+    let toggles: Vec<i64> = []
+    for t in tags {
+        if t.name == "toggle" && t.value is .Some(v) && !v.is_empty() {
+            if parse_datetime_minutes(v) is .Some(m) { toggles.push(m) }
+        }
+    }
+    toggles.sort()
+    let elapsed: i64 = 0
+    let running = true
+    let seg = start
+    for t in toggles {
+        if running {
+            if t >= seg { elapsed += t - seg }
+            running = false
+        } else {
+            seg = t
+            running = true
+        }
+    }
+    let n = now.minutes()
+    if running && n >= seg { elapsed += n - seg }
+    " @$name(${format_duration(elapsed)})"
+}
+
+@derive(Copy)
+pub struct ToggleOptions {
+    auto_timestamp: bool = true
+    now: Moment
+}
+
+priv fn toggle(content: str, index: u64, o: ToggleOptions, target: Status) -> str {
+    let lines = split_lines(content)
+    if index >= lines.len() { return content.clone() }
+    let indent = leading_whitespace(lines[index])
+    let parsed = parse(content, o.now)
+    let .Some(p) = parsed.get_view(index) else { return content.clone() }
+    let (sym, tag, el) = if target == Status.Done { (DONE, "done", "lasted") } else { (CANCELLED, "cancelled", "wasted") }
+    if p.kind == Kind.Task {
+        let clean = strip_status_tags(p.text)
+        if p.status == .Some(target) {
+            lines[index] = "$indent$PENDING $clean"
+        } else {
+            let stamp = if o.auto_timestamp { " @$tag(${format_timestamp(o.now)})" } else { "" }
+            let elapsed = if o.auto_timestamp { elapsed_tag(p.tags, o.now, el) } else { "" }
+            lines[index] = "$indent$sym $clean$stamp$elapsed"
+        }
+        return join_lines(lines)
+    }
+    if p.kind == Kind.Note && !p.text.is_empty() {
+        let stamp = if o.auto_timestamp { " @$tag(${format_timestamp(o.now)})" } else { "" }
+        lines[index] = "$indent$sym ${p.text}$stamp"
+        return join_lines(lines)
+    }
+    content.clone()
+}
+
+/// Toggles `✔` on the line (a plain note becomes a done task).
+pub fn toggle_done(content: str, index: u64, o: ToggleOptions) -> str { toggle(content, index, o, .Done) }
+
+/// Toggles `✘` on the line (a plain note becomes a cancelled task).
+pub fn toggle_cancelled(content: str, index: u64, o: ToggleOptions) -> str { toggle(content, index, o, .Cancelled) }
+
+// ---------------------------------------------------------------- editing helpers
+
+/// New text and the caret (a byte offset into it).
+@derive(Eq, Show)
+pub struct Edit { content: str, caret: u64 }
+
+priv fn simple_snippet(t: str) -> Option<str> {
+    match t {
+        "t" => .Some("@today")
+        "c" => .Some("@critical")
+        "h" => .Some("@high")
+        "l" => .Some("@low")
+        "--" => .Some(SECTION_SEPARATOR)
+        _ => .None
+    }
+}
+
+priv fn paren_snippet(t: str) -> Option<str> {
+    match t {
+        "d" => .Some("due")
+        "s" => .Some("started")
+        "cr" => .Some("created")
+        "tg" => .Some("toggle")
+        "est" => .Some("est")
+        _ => .None
+    }
+}
+
+/// PlainTasks Tab completion at byte offset `pos`; `.None` lets the caller indent instead.
+pub fn tab_complete(content: str, pos: u64, now: Moment) -> Option<Edit> {
+    let before = content[0..pos].clone()
+    let after = content[pos..content.len()].clone()
+
+    // 1. Inside `@(due|started|created|toggle|est)(...)` with `)` right after the caret.
+    if after.starts_with(")") {
+        let p = before.len()
+        let open: Option<u64> = .None
+        while p > 0 {
+            p -= 1
+            let b = before.byte(p)
+            if b == '(' { open = .Some(p); break }
+            if b == ')' || b == '\n' { break }
+        }
+        if open is .Some(op) {
+            let names: [str; 5] = ["due", "started", "created", "toggle", "est"]
+            for name in names {
+                if op >= name.len() + 1 && has_at_ci(before, op - name.len(), name) && before.byte(op - name.len() - 1) == '@' {
+                    let prefix = before[0..op - name.len() - 1].clone()
+                    let inner = trim_ws(before[op + 1..before.len()].clone())
+                    let rest = after[1..after.len()].clone()
+                    if inner.is_empty() {
+                        if name == "est" { return .Some(Edit { content: content.clone(), caret: pos + 1 }) }
+                        let value = if name == "due" { format_ymd(now) } else { format_timestamp(now) }
+                        let filled = "@$name($value)"
+                        return .Some(Edit { content: "$prefix$filled$rest", caret: prefix.len() + filled.len() })
+                    }
+                    if name != "est" && resolve_relative_date(inner, now) is .Some(r) {
+                        let filled = "@$name($r)"
+                        return .Some(Edit { content: "$prefix$filled$rest", caret: prefix.len() + filled.len() })
+                    }
+                    return .Some(Edit { content: content.clone(), caret: pos + 1 })
+                }
+            }
+        }
+    }
+
+    // 2. A trigger right before the caret, after whitespace or at the start of the text.
+    let triggers: [str; 10] = ["est", "--", "cr", "tg", "t", "c", "h", "l", "d", "s"]
+    for trig in triggers {
+        if before.ends_with(trig) {
+            let start = before.len() - trig.len()
+            if start == 0 || is_ws(before.byte(start - 1)) {
+                let head = before[0..start].clone()
+                if simple_snippet(trig) is .Some(rep) {
+                    return .Some(Edit { content: "$head$rep$after", caret: head.len() + rep.len() })
+                }
+                if paren_snippet(trig) is .Some(name) {
+                    return .Some(Edit { content: "$head@$name()$after", caret: head.len() + name.len() + 2 })
+                }
+            }
+        }
+    }
+
+    // 3. Expand shorthand dates elsewhere in the document.
+    let expanded = expand_dates(content, now)
+    if expanded != content {
+        return .Some(Edit { content: expanded, caret: expand_dates(before, now).len() })
+    }
+    .None
+}
+
+/// Result of `new_task_at`: the text and where the caret goes (line, byte column).
+@derive(Eq, Show)
+pub struct NewTask { content: str, line: u64, column: u64 }
+
+/// ⌘Enter: a sibling task under a task, a child under a project, or a task from a note.
+pub fn new_task_at(content: str, index: u64, now: Moment) -> NewTask {
+    let lines = split_lines(content)
+    let at = std.num.min(index, lines.len() - 1)
+    let raw = lines[at].clone()
+    let parsed = parse(content, now)
+    let kind = if parsed.get_view(at) is .Some(p) { p.kind } else { Kind.Blank }
+    if kind == Kind.Blank {
+        let indent = leading_whitespace(raw)
+        let k = at
+        while k > 0 {
+            k -= 1
+            if !trim_ws(lines[k]).is_empty() {
+                let prev = leading_whitespace(lines[k])
+                indent = if is_project_line(lines[k]) { "$prev  " } else { prev }
+                break
+            }
+        }
+        let fresh = "$indent$PENDING "
+        let col = fresh.len()
+        lines[at] = fresh
+        return NewTask { content: join_lines(lines), line: at, column: col }
+    }
+    if kind == Kind.Project || kind == Kind.ArchiveHeader || kind == Kind.Task {
+        let indent = if kind == Kind.Task { leading_whitespace(raw) } else { "${leading_whitespace(raw)}  " }
+        let fresh = "$indent$PENDING "
+        let col = fresh.len()
+        let out: Vec<str> = []
+        for k in 0..lines.len() {
+            out.push(lines[k].clone())
+            if k == at { out.push(fresh.clone()) }
+        }
+        return NewTask { content: join_lines(out), line: at + 1, column: col }
+    }
+    let text = if parsed.get_view(at) is .Some(p) { p.text.clone() } else { "" }
+    let converted = "${leading_whitespace(raw)}$PENDING $text"
+    let col = converted.len()
+    lines[at] = converted
+    NewTask { content: join_lines(lines), line: at, column: col }
+}
+
+/// ⌘⇧A: moves done and cancelled tasks (with their indented notes) under `Archive:`,
+/// adding `@project(Parent / Child)` breadcrumbs. Returns the text and how many tasks moved.
+pub fn archive(content: str, now: Moment) -> (str, u64) {
+    let lines = split_lines(content)
+    let parsed = parse(content, now)
+    let blocks: Vec<str> = []
+    let moved: u64 = 0
+    let remove: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i < parsed.len() {
+        let line = parsed.get_view(i) ?? parsed[0]
+        let done_like = line.status == .Some(Status.Done) || line.status == .Some(Status.Cancelled)
+        if !line.in_archive && line.kind == Kind.Task && done_like {
+            let entry = "  ${trim_ws(line.raw)}"
+            if !has_tag(line.tags, "project") && !line.project_path.is_empty() {
+                entry.push(" @project(${std.text.join(line.project_path, " / ")})")
+            }
+            blocks.push(move entry)
+            let _ = remove.insert(i)
+            moved += 1
+            let j = i + 1
+            while j < parsed.len() {
+                let sub = parsed.get_view(j) ?? parsed[0]
+                if sub.in_archive { break }
+                if sub.kind == Kind.Note && sub.indent > line.indent && !is_archive_separator(sub.raw) {
+                    blocks.push("    ${trim_ws(sub.raw)}")
+                    let _ = remove.insert(j)
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    if moved == 0 { return (content.clone(), 0) }
+    let remaining: Vec<str> = []
+    for k in 0..lines.len() { if !remove.contains(k) { remaining.push(lines[k].clone()) } }
+    let header: Option<u64> = .None
+    for k in 0..remaining.len() { if is_archive_header(remaining[k]) { header = .Some(k); break } }
+    if header is .Some(h) {
+        let out: Vec<str> = []
+        for k in 0..h + 1 { out.push(remaining[k].clone()) }
+        for b in blocks { out.push(b.clone()) }
+        for k in h + 1..remaining.len() { out.push(remaining[k].clone()) }
+        return (join_lines(out), moved)
+    }
+    while !remaining.is_empty() && trim_ws(remaining[remaining.len() - 1]).is_empty() {
+        remaining.truncate(remaining.len() - 1)
+    }
+    if !remaining.is_empty() { remaining.push("") }
+    remaining.push(ARCHIVE_SEPARATOR.clone())
+    remaining.push("Archive:")
+    for b in blocks { remaining.push(b.clone()) }
+    (join_lines(remaining), moved)
+}
+
+/// Which lines stay visible when filtering by tags: matching tasks and their project headers.
+pub fn filter_by_tags(lines: [Line], active: [str]) -> Vec<bool> {
+    let vis: Vec<bool> = Vec.filled(lines.len(), active.is_empty())
+    if active.is_empty() { return vis }
+    let stack: Vec<(u64, i64)> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.kind == Kind.ArchiveHeader {
+            stack.clear()
+            stack.push((i, -1))
+            continue
+        }
+        if line.kind == Kind.Project {
+            while !stack.is_empty() && stack[stack.len() - 1].1 >= line.indent.to_i64() {
+                stack.truncate(stack.len() - 1)
+            }
+            stack.push((i, line.indent.to_i64()))
+            continue
+        }
+        if line.kind == Kind.Task {
+            let all = true
+            for w in active {
+                if !has_tag(line.tags, std.text.ascii_lower_str(w)) { all = false; break }
+            }
+            if all {
+                vis[i] = true
+                for p in stack { vis[p.0] = true }
+            }
+        }
+    }
+    vis
+}
+
+pub const SAMPLE: str = """
+    Release Checklist:
+      ☐ Review open pull requests @high @today
+      ☐ Write release notes @due(+2)
+      ☐ Update changelog and tag v1.0 @due(+5)
+      ✔ Set up automated CI pipeline @done(2026-12-01 10:15)
+
+    Backlog:
+      ☐ Explore keyboard shortcut customization @low @ux
+      ✘ Legacy XML exporter @cancelled(2026-12-02 14:30)
+    """

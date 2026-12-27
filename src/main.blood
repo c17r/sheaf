@@ -1,0 +1,35 @@
+/// Sheaf: a programmer's notebook over self-contained `.sheaf` SQLite libraries.
+///
+/// Usage: `sheaf [LIBRARY.sheaf]`. Without an argument it reopens the last library,
+/// or creates `~/Documents/Sheaf/Personal.sheaf` (the TypeScript build's default).
+namespace sheaf
+
+pub fn main() -> u8 {
+    provide { sheaf.Sql, sheaf.app.Platform, std.sys.Host, std.os.Libc, ui.WindowHost } {
+        let settings = sheaf.load_settings()
+        let args = std.os.args()
+        let raw = if args.len() > 0 { args[0].clone() } else { settings.last_library ?? sheaf.default_library_path() }
+        let path = sheaf.library_file_name(sheaf.resolve_path(raw))
+        let lib = try { sheaf.Library.open(path, .None, true)? } catch {
+            sheaf.SqlError { code, message } => {
+                let _ = try { std.os.eprint("sheaf: cannot open $path: $message ($code)\n")?; true } catch { std.os.Errno { .. } => false }
+                return 1
+            }
+        }
+        let st = sheaf.app.State {}
+        sheaf.app.boot(lib, mut st, settings, sheaf.app.macos_dark())
+        sheaf.app.start_view(lib, mut st)
+        let r = ui.app.Runner.open<ui.app.Main, sheaf.app.Msg>()
+        for f in sheaf.app.extra_fonts() { r.font(f.0, f.1, f.2) }
+        loop {
+            let more = r.next(mut st, sheaf.app.shell, sheaf.app.draw_win) { mut s, move m, mut c =>
+                sheaf.app.handle(mut lib, mut s, move m, mut c)
+            }
+            if !more { break }
+            sheaf.app.pump(mut lib, mut st, mut r)
+        }
+        r.close()
+        lib.close()
+        0
+    }
+}

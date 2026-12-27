@@ -1,5 +1,9 @@
-node_modules/
-dist/
+# Blood package store and build output
+.blood/
+.blood-db/
+bin/
+
+# Sheaf libraries and SQLite side files
 *.sheaf
 *.sheaf-wal
 *.sheaf-shm

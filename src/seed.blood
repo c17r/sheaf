@@ -1,0 +1,107 @@
+/// Starter content for a brand-new library.
+namespace sheaf
+
+priv const WELCOME_MD: str = """
+    # Welcome to Sheaf
+
+    **Sheaf** is a local programmer's notebook inspired by **Quiver**.
+
+    Every library is a single self-contained `.sheaf` file storing your **Books**, **Pages**, **Cells**, **Tags**, full-text search index, and embedded **Attachments**.
+
+    - Switch between **Editor**, **Split**, and **Preview** modes in the page toolbar.
+    - Launch **Presentation Mode** to present any page cleanly, one cell at a time.
+    - Mix **Rich Text**, **Code**, **Markdown**, **LaTeX**, **Diagram**, and **To Do** cells in the same page.
+    """
+
+priv const WELCOME_TODO: str = """
+    Explore Sheaf:
+      ☐ Try checking off this task with Cmd+D @today @high
+      ☐ Press Cmd+Enter on a line to create a new task
+      ☐ Type @due(+3) and press Enter or Tab to expand relative dates @due(+3)
+      ☐ Press Cmd+Shift+A to archive completed tasks into Archive:
+      ✔ Created your first Sheaf library @done(2026-12-07 09:00)
+
+    Shortcuts Reference:
+      ☐ Cancel a task with Alt+C (or Ctrl+C on macOS) @low
+      ☐ Open the Library-Wide Tasks view in the left sidebar @tasks
+    """
+
+priv const WELCOME_CODE: str = r#"// Code cells keep their language, monospace layout, and copy-friendly text
+interface Library {
+  path: string;
+  books: number;
+  pages: number;
+}
+
+export function summarize(lib: Library): string {
+  return `${lib.path}: ${lib.books} books, ${lib.pages} pages`;
+}"#
+
+priv const WELCOME_LATEX: str = r#"\int_{-\infty}^{\infty} e^{-x^2} \, dx = \sqrt{\pi} \qquad \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}"#
+
+priv const WELCOME_DIAGRAM: str = """
+    flowchart LR
+      L["Sheaf Library (.sheaf)"] --> B["Books"]
+      B --> P["Pages"]
+      P --> C1["Markdown / Text"]
+      P --> C2["Code / LaTeX / Diagram"]
+      P --> C3["To Do (PlainTasks)"]
+    """
+
+priv const GUIDE_TODO: str = """
+    Backend Tasks:
+      ☐ Benchmark full-text search query latency @high @perf @due(+2)
+      ☐ Verify Quiver .qvlibrary attachment import @critical @today
+      Sub-project:
+        ☐ Test nested project completion stats @due(+1w)
+        ✔ Design self-contained BLOB attachment storage @done(2026-12-06 16:40)
+
+    Notes:
+      Plain text lines can sit anywhere without breaking task counts.
+      Reference docs: https://github.com/aziz/PlainTasks
+    """
+
+priv fn guide_md(welcome_id: str) -> str {
+    let head = """
+        ## PlainTasks Syntax & Shortcuts
+
+        Sheaf's **To Do** cell implements Sublime Text's **PlainTasks** workflow:
+
+        | Shortcut | Action |
+        |---|---|
+        | `Cmd + Enter` or `Cmd + I` | Create new task (or convert line to task) |
+        | `Cmd + D` | Toggle task done (`✔`) with `@done(YYYY-MM-DD HH:MM)` |
+        | `Alt + C` (or `Ctrl + C` on macOS) | Toggle task cancelled (`✘`) with `@cancelled(...)` |
+        | `Cmd + Shift + A` | Archive done & cancelled tasks into `Archive:` |
+        | `d` then `Tab` | Insert `@due()` snippet |
+        | `Cmd + Shift + U` | Open URL on the current line |
+
+        """
+    "${head}Link back to [[Welcome to Sheaf]] using wiki links or `sheaf://page/$welcome_id`!"
+}
+
+pub fn Library.seed_starter_content(lib: Library) needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let book = lib.create_book("Getting Started", "A tour of Sheaf books, pages, cells, and PlainTasks To Do lists.", "book-open")?
+    let welcome = lib.create_page(NewPage {
+        book_id: .Some(book.id.clone())
+        title: "Welcome to Sheaf"
+        is_favorite: true
+        tags: ["welcome", "guide", "sheaf"]
+        cells: [
+            NewCell { kind: .Markdown, content: WELCOME_MD.clone() }
+            NewCell { kind: .Todo, content: WELCOME_TODO.clone() }
+            NewCell { kind: .Code, language: .Some("typescript"), content: WELCOME_CODE.clone() }
+            NewCell { kind: .Latex, content: WELCOME_LATEX.clone() }
+            NewCell { kind: .Diagram, language: .Some("mermaid"), content: WELCOME_DIAGRAM.clone() }
+        ]
+    })?
+    let _ = lib.create_page(NewPage {
+        book_id: .Some(book.id.clone())
+        title: "PlainTasks To Do Cell Guide"
+        tags: ["plaintasks", "todo", "guide"]
+        cells: [
+            NewCell { kind: .Markdown, content: guide_md(welcome.summary.id) }
+            NewCell { kind: .Todo, content: GUIDE_TODO.clone() }
+        ]
+    })?
+}

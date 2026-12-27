@@ -1,0 +1,98 @@
+namespace sheaf.export_tests
+
+fn now() -> sheaf.tasks.Moment { sheaf.tasks.Moment { year: 2026, month: 12, day: 7, hour: 14, minute: 30 } }
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "imports Quiver notebooks, notes, all cell types, tags, trash and resources" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("sheaf-qv")?
+        defer std.test.TempDir.close_quiet(move root)
+        let lib_dir = std.path.join(root.path(), "MyNotes.qvlibrary")
+        let eng = std.path.join(lib_dir, "ENG-1.qvnotebook")
+        let note = std.path.join(eng, "NOTE-1.qvnote")
+        let res = std.path.join(note, "resources")
+        let trash = std.path.join(lib_dir, "Trash.qvnotebook")
+        let trash_note = std.path.join(trash, "TRASH-1.qvnote")
+        std.sys.Fs.make_dir_all(res)?
+        std.sys.Fs.make_dir_all(trash_note)?
+        write(std.path.join(eng, "meta.json"), "{\"name\":\"Engineering\",\"uuid\":\"ENG-1\"}")?
+        write(std.path.join(note, "meta.json"), "{\"title\":\"API Overview\",\"uuid\":\"NOTE-1\",\"created_at\":1700000000,\"updated_at\":1700001000,\"tags\":[\"api\",\"quiver\"]}")?
+        write(std.path.join(note, "content.json"), """
+            {"title":"API Overview","cells":[
+              {"type":"markdown","data":"Architecture diagram:\\n![arch](quiver-image-url/arch.png)"},
+              {"type":"code","language":"python","data":"print(\\"hello\\")"},
+              {"type":"latex","data":"a^2 + b^2 = c^2"},
+              {"type":"diagram","diagramType":"sequence","data":"A->B: ping"}
+            ]}
+            """)?
+        let png: Vec<u8> = [137, 80, 78, 71, 9, 9]
+        std.sys.Fs.write(std.path.join(res, "arch.png"), png)?
+        write(std.path.join(trash, "meta.json"), "{\"name\":\"Trash\",\"uuid\":\"Trash\"}")?
+        write(std.path.join(trash_note, "meta.json"), "{\"title\":\"Old Scratchpad\",\"uuid\":\"TRASH-1\"}")?
+        write(std.path.join(trash_note, "content.json"), "{\"title\":\"Old Scratchpad\",\"cells\":[{\"type\":\"text\",\"data\":\"<p>Deleted</p>\"}]}")?
+
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let r = sheaf.import_quiver(lib, lib_dir)?
+        assert r.books_created == 1
+        assert r.pages_imported == 2
+        assert r.cells_imported == 5
+        assert r.attachments_imported == 1
+        assert r.warnings.is_empty()
+
+        let active = lib.list_pages(sheaf.PageFilter { view: .Some(.All) })?
+        assert active.len() == 1
+        assert active[0].title == "API Overview"
+        assert active[0].book_name == "Engineering"
+        assert active[0].tags == ["api", "quiver"]
+        assert active[0].created_at == 1700000000000
+        let .Some(detail) = lib.page(active[0].id, false)? else { assert false; return }
+        assert detail.cells.len() == 4
+        assert detail.cells[0].content.contains("/api/attachments/")
+        assert !detail.cells[0].content.contains("quiver-image-url")
+        assert detail.cells[1].language == "python"
+        assert detail.cells[2].kind == sheaf.CellType.Latex
+        assert detail.cells[3].kind == sheaf.CellType.Diagram && detail.cells[3].language == "sequence"
+        let trashed = lib.list_pages(sheaf.PageFilter { view: .Some(.Trash) })?
+        assert trashed.len() == 1 && trashed[0].title == "Old Scratchpad"
+
+        let html = sheaf.page_html(detail, lib, now(), "today")
+        assert html.contains("data:image/png;base64,iVBORwkJ")
+        assert html.contains("<h1>API Overview</h1>")
+        assert html.contains("print(&quot;hello&quot;)")
+
+        let missing = try { let _ = sheaf.import_quiver(lib, std.path.join(root.path(), "nope"))?; "" } catch { sheaf.ImportError { message } => message, sheaf.SqlError { message, .. } => message }
+        assert missing.contains("Path not found")
+    }
+}
+
+test "markdown export with front matter and every cell type" {
+    let p = sheaf.Page {
+        summary: sheaf.PageSummary { id: "p", book_id: "b", book_name: "Notes", title: "Say \"hi\"", tags: ["a"], created_at: 0, updated_at: 1796769373031 }
+        cells: [
+            sheaf.Cell { id: "1", page_id: "p", kind: .Markdown, content: "  **Bold**  " }
+            sheaf.Cell { id: "2", page_id: "p", kind: .Text, content: "<p>One</p><p>Two &amp; three<br>four</p><ul><li>x</li></ul>" }
+            sheaf.Cell { id: "3", page_id: "p", kind: .Code, language: "rust", content: "fn main() {}" }
+            sheaf.Cell { id: "4", page_id: "p", kind: .Latex, content: "x^2" }
+            sheaf.Cell { id: "5", page_id: "p", kind: .Diagram, content: "graph TD" }
+            sheaf.Cell { id: "6", page_id: "p", kind: .Todo, content: "☐ a" }
+        ]
+    }
+    let out = sheaf.page_markdown(p)
+    assert out.starts_with("---\ntitle: \"Say \\\"hi\\\"\"\nbook: \"Notes\"\ntags: [\"a\"]\ncreated: 1970-01-01T00:00:00.000Z\n")
+    assert out.contains("# Say \"hi\"\n\n**Bold**\n\nOne\n\nTwo & three\nfour\n\n- x")
+    assert out.contains("```rust\nfn main() {}\n```")
+    assert out.contains("$$\nx^2\n$$")
+    assert out.contains("```mermaid\ngraph TD\n```")
+    assert out.ends_with("```todo\n☐ a\n```\n")
+    assert sheaf.iso_utc(1796769373031) == "2026-12-08T22:36:13.031Z"
+}
+
+test "rich text converts to lines and back" {
+    assert sheaf.html_to_text("<p>a &lt;b&gt;</p><p><br></p><p>c</p>") == "a <b>\n\nc"
+    assert sheaf.text_to_html("a <b>\n\nc") == "<p>a &lt;b&gt;</p><p><br></p><p>c</p>"
+    assert sheaf.safe_file_name("a/b: c", "md") == "a-b- c.md"
+}

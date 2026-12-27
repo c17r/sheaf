@@ -1,0 +1,161 @@
+namespace sheaf.store_tests
+
+fn now() -> sheaf.tasks.Moment { sheaf.tasks.Moment { year: 2026, month: 12, day: 7, hour: 14, minute: 30 } }
+
+fn ids(ps: [sheaf.PageSummary]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in ps { out.push(p.id.clone()) }
+    out
+}
+
+test "books, pages, cells, tags, FTS5 search and BLOB attachments persist in one file" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sheaf-db")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "work.sheaf")
+        let lib = sheaf.Library.open(path, .Some("Work Library"), false)?
+        let book = lib.create_book("Architecture", "", "")?
+        assert book.name == "Architecture"
+        let page = lib.create_page(sheaf.NewPage {
+            book_id: .Some(book.id.clone())
+            title: "SQLite Storage Design"
+            tags: ["sqlite", "design"]
+            cells: [
+                sheaf.NewCell { kind: .Markdown, content: "All attachments are stored inside SQLite BLOBs." }
+                sheaf.NewCell { kind: .Code, language: .Some("sql"), content: "SELECT * FROM pages;" }
+                sheaf.NewCell { kind: .Todo, content: "Storage:\n  ☐ Verify WAL checkpoint @high @today\n  ☐ Add FTS5 index @backend" }
+            ]
+        })?
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]
+        let att = lib.create_attachment(.Some(page.summary.id.clone()), "diagram.png", "image/png", png)?
+
+        assert ids(lib.list_pages(sheaf.PageFilter { search: "BLOBs" })?) == [page.summary.id.clone()]
+        assert ids(lib.list_pages(sheaf.PageFilter { search: "sqlite" })?) == [page.summary.id.clone()]
+        assert lib.list_pages(sheaf.PageFilter { search: "nothing-matches-this" })?.is_empty()
+
+        let open = lib.tasks(sheaf.TaskFilter { status: .Some(sheaf.tasks.Status.Pending) }, now())?
+        assert open.len() == 2
+        assert open[0].priority == .Some(sheaf.tasks.Priority.High)
+        let _ = lib.toggle_task(open[0].cell_id, open[0].line, false, true, now())?
+        let left = lib.tasks(sheaf.TaskFilter { status: .Some(sheaf.tasks.Status.Pending) }, now())?
+        assert left.len() == 1
+        assert left[0].text.contains("FTS5")
+        lib.close()
+        assert std.sys.Fs.exists(path)?
+
+        let again = sheaf.Library.open(path, .None, false)?
+        defer again.close()
+        let info = again.info()?
+        assert info.name == "Work Library"
+        assert info.page_count == 1
+        assert info.book_count == 1
+        assert info.attachment_count == 1
+        assert info.size_bytes > 0
+        let .Some((meta, data)) = again.attachment(att.id)? else { assert false; return }
+        assert meta.filename == "diagram.png"
+        assert data == [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]
+        let .Some(loaded) = again.page(page.summary.id, true)? else { assert false; return }
+        assert loaded.cells.len() == 3
+        assert loaded.cells[2].content.contains("✔ Verify WAL checkpoint")
+        assert loaded.summary.tags == ["design", "sqlite"]
+        assert loaded.summary.excerpt == "All attachments are stored inside SQLite BLOBs."
+        assert loaded.summary.cell_types.len() == 3
+    }
+}
+
+test "favorites, cell reordering, trash, restore and empty trash" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let page = lib.create_page(sheaf.NewPage {
+            title: "Reorder Test"
+            cells: [sheaf.NewCell { kind: .Markdown, content: "First" }, sheaf.NewCell { kind: .Code, content: "Second" }]
+        })?
+        let pid = page.summary.id.clone()
+        let _ = lib.update_page(pid, sheaf.PagePatch { is_favorite: .Some(true) })?
+        assert lib.list_pages(sheaf.PageFilter { view: .Some(.Favorites) })?.len() == 1
+        let .Some(re) = lib.reorder_cells(pid, [page.cells[1].id.clone(), page.cells[0].id.clone()])? else { assert false; return }
+        assert re.cells[0].content == "Second" && re.cells[1].content == "First"
+        assert lib.trash_page(pid)?
+        assert lib.list_pages(sheaf.PageFilter { view: .Some(.All) })?.is_empty()
+        assert lib.list_pages(sheaf.PageFilter { view: .Some(.Trash) })?.len() == 1
+        assert lib.restore_page(pid)?
+        assert lib.list_pages(sheaf.PageFilter { view: .Some(.All) })?.len() == 1
+        assert lib.trash_page(pid)?
+        assert lib.empty_trash()? == 1
+        assert lib.list_pages(sheaf.PageFilter { view: .Some(.Trash) })?.is_empty()
+    }
+}
+
+test "cells insert at a position, update, delete and repack" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let page = lib.create_page(sheaf.NewPage { title: "Cells" })?
+        let pid = page.summary.id.clone()
+        assert page.cells.len() == 1 && page.cells[0].kind == sheaf.CellType.Markdown
+        let .Some(code) = lib.create_cell(pid, sheaf.NewCell { kind: .Code, content: "x = 1" }, .Some(0))? else { assert false; return }
+        assert code.language == "javascript" && code.sort_order == 0
+        let .Some(todo) = lib.create_cell(pid, sheaf.NewCell { kind: .Todo }, .None)? else { assert false; return }
+        assert todo.sort_order == 2
+        let .Some(up) = lib.update_cell(code.id, sheaf.CellPatch { content: .Some("x = 2"), language: .Some("python") })? else { assert false; return }
+        assert up.content == "x = 2" && up.language == "python"
+        assert lib.delete_cell(code.id)?
+        let .Some(p2) = lib.page(pid, false)? else { assert false; return }
+        assert p2.cells.len() == 2 && p2.cells[0].sort_order == 0 && p2.cells[1].sort_order == 1
+        assert ids(lib.list_pages(sheaf.PageFilter { search: "python" })?).is_empty()
+    }
+}
+
+test "tags, books, smart view counts, duplicate and seeding" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let lib = sheaf.Library.open(":memory:", .None, true)?
+        defer lib.close()
+        let books = lib.books()?
+        assert books.len() == 2 && books[0].is_inbox && books[1].name == "Getting Started"
+        assert books[1].page_count == 2
+        let c = lib.counts(now())?
+        assert c.all == 2 && c.favorites == 1 && c.inbox == 0 && c.trash == 0
+        assert c.tasks > 0
+        let tags = lib.tags()?
+        assert tags[0].name == "guide" && tags[0].page_count == 2
+        let welcome = lib.list_pages(sheaf.PageFilter { tag: .Some("WELCOME") })?
+        assert welcome.len() == 1 && welcome[0].title == "Welcome to Sheaf"
+        let .Some(copy) = lib.duplicate_page(welcome[0].id)? else { assert false; return }
+        assert copy.summary.title == "Welcome to Sheaf (Copy)" && copy.cells.len() == 5 && !copy.summary.is_favorite
+        assert lib.list_pages(sheaf.PageFilter { book_id: .Some(books[1].id.clone()), sort: .Some(.Title), ascending: true })?.len() == 3
+        let _ = lib.set_page_tags(copy.summary.id, [" Alpha ", "alpha", "beta"], true)?
+        let .Some(tagged) = lib.page(copy.summary.id, false)? else { assert false; return }
+        assert tagged.summary.tags == ["Alpha", "beta"]
+        assert lib.delete_book(books[1].id)?
+        assert !lib.delete_book(books[0].id)?
+        assert lib.counts(now())?.trash == 3
+        assert lib.list_pages(sheaf.PageFilter { view: .Some(.Recents) })?.is_empty()
+    }
+}
+
+test "an existing library written by the TypeScript build opens and reads" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sheaf-compat")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "legacy.sheaf")
+        // Build the file with raw SQL in the layout the TypeScript build wrote (WAL, FTS5).
+        let db = sheaf.Db.open(path)?
+        db.exec("PRAGMA journal_mode = WAL;")?
+        db.exec("CREATE TABLE library_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO library_meta VALUES ('app','sheaf'),('schema_version','1'),('library_name','Legacy');")?
+        db.close()
+        let lib = sheaf.Library.open(path, .None, false)?
+        defer lib.close()
+        assert lib.info()?.name == "Legacy"
+        let p = lib.create_page(sheaf.NewPage { title: "Hello", cells: [sheaf.NewCell { kind: .Text, content: "<p>Rich &amp; <b>bold</b></p>" }] })?
+        assert p.summary.excerpt == "Rich & bold"
+        assert lib.list_pages(sheaf.PageFilter { search: "bold" })?.len() == 1
+    }
+}
+
+test "fts query and html helpers" {
+    assert sheaf.fts_query("  hello  wor\"ld ") == .Some("\"hello\"* \"world\"*")
+    assert sheaf.fts_query(" -- ") is .None
+    assert sheaf.strip_html("<p>A&nbsp;b</p>\n<p>c &lt;d&gt;</p>") == "A b c <d>"
+    assert sheaf.take_chars("héllo", 2) == "hé"
+}

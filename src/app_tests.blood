@@ -1,0 +1,259 @@
+namespace sheaf.app_tests
+
+fn seed(lib: sheaf.Library) -> str needs { sheaf.Sql, std.sys.Clock, std.sys.Random } fails { sheaf.SqlError } {
+    let p = lib.create_page(sheaf.NewPage {
+        title: "Plan"
+        cells: [
+            sheaf.NewCell { kind: .Todo, content: "Project:\n  ☐ first" }
+            sheaf.NewCell { kind: .Markdown, content: "# Hi\n\n- one" }
+        ]
+    })?
+    p.summary.id
+}
+
+fn cell_content(lib: sheaf.Library, s: sheaf.app.State, ci: u64) -> str needs { sheaf.Sql } fails { sheaf.SqlError } {
+    let .Some(c) = lib.cell(s.cells[ci].id)? else { return "<missing>" }
+    c.content
+}
+
+fn cmd(ch: u32) -> ui.Input { ui.Input.Key { key: .Char { ch }, mods: ui.Mods { cmd: true } } }
+
+test "editor: typing, PlainTasks keys, line splitting and persistence" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let pid = seed(lib)?
+        let app = sheaf.app.State {}
+        sheaf.app.load(lib, mut app, sheaf.Settings { auto_timestamp: false })
+        assert app.pages.len() == 1
+        assert app.cells.len() == 2
+        assert app.cells[0].lines.len() == 2
+
+        let w = ui.Scene.open_in<sheaf.app.Msg>(1, 4096, 1320.0, 820.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+
+        // Lines are display rows until one is edited: start editing the task line.
+        // State changed outside a message, so ask for the rebuild a message would bring.
+        sheaf.app.focus_line(mut app, 0, 1, 11, mut ui.Cmds.new())
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        // Type at the end of the task line; every edit is saved.
+        w.input_with(mut app, .Focus(sheaf.app.line_id(0, 1)), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert w.eph.focus == sheaf.app.line_id(0, 1)
+        let _ = w.edit_field_with(mut app, sheaf.app.line_id(0, 1), ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 11, caret: 11 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        w.input_with(mut app, .Commit { text: " @high" }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.cells[0].lines[1].value == "  ☐ first @high"
+        assert cell_content(lib, app, 0)? == "Project:\n  ☐ first @high"
+
+        // Cmd+D marks it done.
+        w.input_with(mut app, cmd(100u32), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert cell_content(lib, app, 0)? == "Project:\n  ✔ first @high"
+
+        // Enter at the end keeps the indent and moves focus to the new line.
+        w.input_with(mut app, .Key { key: .Enter }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.cells[0].lines.len() == 3
+        assert app.cells[0].lines[2].value == "  "
+        assert w.eph.focus == sheaf.app.line_id(0, 2)
+
+        // Cmd+Enter starts a task; type it, then Tab indents and Shift+Tab outdents.
+        w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods { cmd: true } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        let content = cell_content(lib, app, 0)?
+        assert content.contains(sheaf.tasks.PENDING)
+        let focus_line: u64 = 0
+        for k in 0..app.cells[0].lines.len() { if w.eph.focus == sheaf.app.line_id(0, k) { focus_line = k } }
+        assert app.cells[0].lines[focus_line].value.contains(sheaf.tasks.PENDING)
+        w.input_with(mut app, .Commit { text: "second" }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        let typed = app.cells[0].lines[focus_line].value.clone()
+        assert typed.ends_with("☐ second")
+        w.input_with(mut app, .Key { key: .Tab }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.cells[0].lines[focus_line].value == "  $typed"
+        w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods { shift: true } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.cells[0].lines[focus_line].value == typed
+
+        // Backspace at the start of a line joins it to the previous one.
+        let before = app.cells[0].lines.len()
+        let _ = w.edit_field_with(mut app, sheaf.app.line_id(0, focus_line), ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: 0 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        w.input_with(mut app, .Key { key: .Backspace }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.cells[0].lines.len() == before - 1
+        assert w.eph.focus == sheaf.app.line_id(0, focus_line - 1)
+
+        // Down from the last line moves into the next cell; Up comes back.
+        let last = app.cells[0].lines.len() - 1
+        sheaf.app.focus_line(mut app, 0, last, 0, mut ui.Cmds.new())
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        w.input_with(mut app, .Focus(sheaf.app.line_id(0, last)), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        w.input_with(mut app, .Key { key: .Down }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert w.eph.focus == sheaf.app.line_id(1, 0)
+        w.input_with(mut app, .Key { key: .Up }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert w.eph.focus == sheaf.app.line_id(0, last)
+
+        // A multi-line paste becomes separate lines.
+        sheaf.app.insert_text(mut app, 1, 2, 5, 5, "\n- two\r\n- three", mut ui.Cmds.new())
+        assert sheaf.app.cell_text(app.cells[1]) == "# Hi\n\n- one\n- two\n- three"
+        assert app.cells[1].lines.len() == 5
+        assert app.cells[1].lines[4].selection.caret == 7
+
+        // Renaming the page updates the list and the database.
+        w.input_with(mut app, .Focus(sheaf.app.title_id()), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.edit_field_with(mut app, sheaf.app.title_id(), ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: 4 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        w.input_with(mut app, .Commit { text: "Roadmap" }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.pages[0].title == "Roadmap"
+        let .Some(saved) = lib.page(pid, false)? else { assert false; return }
+        assert saved.summary.title == "Roadmap"
+
+        // Every mode, menu and modal draws.
+        let modes: [sheaf.app.Mode; 3] = [.Edit, .Preview, .Split]
+        for md in modes {
+            sheaf.app.update(lib, mut app, sheaf.app.Msg.SetMode(md), mut ui.Cmds.new())
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        }
+        let menus: [sheaf.app.Menu; 10] = [.Library, .PageActions, .Export, .BookPicker, .Sort, .CellType, .Language, .LinkPage, .TaskBook, .TaskPriority]
+        for mn in menus {
+            sheaf.app.update(lib, mut app, sheaf.app.Msg.OpenMenu(mn), mut ui.Cmds.new())
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+            assert app.menu == mn
+            sheaf.app.update(lib, mut app, sheaf.app.Msg.CloseMenu, mut ui.Cmds.new())
+        }
+        let modals: [sheaf.app.Modal; 4] = [.Settings, .Library, .Import, .Presentation]
+        for md in modals {
+            sheaf.app.update(lib, mut app, sheaf.app.Msg.OpenModal(md), mut ui.Cmds.new())
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+            assert app.modal == md
+            sheaf.app.update(lib, mut app, sheaf.app.Msg.CloseModal, mut ui.Cmds.new())
+        }
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.OpenModal(.Settings), mut ui.Cmds.new())
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.OpenMenu(.Theme), mut ui.Cmds.new())
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.CloseModal, mut ui.Cmds.new())
+    }
+}
+
+test "pages, tags, cells, trash and the task list" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let _ = seed(lib)?
+        let app = sheaf.app.State {}
+        sheaf.app.load(lib, mut app, sheaf.Settings { auto_timestamp: false })
+        let w = ui.Scene.open_in<sheaf.app.Msg>(1, 4096, 1320.0, 820.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+
+        // Cmd+N creates a page and focuses its title.
+        w.input_with(mut app, cmd(110u32), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.pages.len() == 2
+        assert w.eph.focus == sheaf.app.title_id()
+        assert app.cells.len() == 1 && app.cells[0].kind == sheaf.CellType.Markdown
+
+        // Tags commit on a comma or Enter.
+        let tags_id = tag_input_id()
+        w.input_with(mut app, .Focus(tags_id), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        w.input_with(mut app, .Commit { text: "work, ideas" }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        w.input_with(mut app, .Key { key: .Enter }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.tags.len() == 2
+        let .Some(cur) = app.page else { assert false; return }
+        assert cur.tags == ["ideas", "work"] || cur.tags == ["work", "ideas"]
+
+        // Cells: add, change type, move, delete.
+        let c = ui.Cmds.new()
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.AddCell { at: 1, kind: .Todo }, mut c)
+        assert app.cells.len() == 2 && app.cells[1].kind == sheaf.CellType.Todo
+        app.active = 0
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.SetKind(.Code), mut c)
+        assert app.cells[0].kind == sheaf.CellType.Code
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.MoveCell { cell: 1, up: true }, mut c)
+        assert app.cells[0].kind == sheaf.CellType.Todo
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.DeleteCell(1), mut c)
+        assert app.cells.len() == 1
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+
+        // Favorite, trash, restore, duplicate.
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.Favorite, mut c)
+        assert app.counts.favorites == 1
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.Trash, mut c)
+        assert app.page is .None
+        assert app.counts.trash == 1
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.Go(sheaf.app.Nav.View(.Trash)), mut c)
+        assert app.pages.len() == 1
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.Open(app.pages[0].id.clone()), mut c)
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.Restore, mut c)
+        assert app.counts.trash == 0
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.Duplicate, mut c)
+        assert app.counts.all == 3
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+
+        // Search narrows the list.
+        app.search.set("first")
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.Go(sheaf.app.Nav.View(.All)), mut c)
+        assert app.pages.len() == 1 && app.pages[0].title == "Plan"
+
+        // The task list toggles tasks in place.
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.ShowTasks, mut c)
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        // "first" in Plan, plus the empty task cell on the new page and on its copy.
+        assert app.tasks.len() == 3
+        let ix: u64 = 0
+        for k in 0..app.tasks.len() { if app.tasks[k].text == "first" { ix = k } }
+        let t = app.tasks[ix].cell_id.clone()
+        let line = app.tasks[ix].line
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.ToggleTask { cell: t, line, cancel: false }, mut c)
+        assert app.tasks.len() == 2
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.TaskStatus(1), mut c)
+        assert app.tasks.len() == 1 && app.tasks[0].text == "first"
+
+        // Books.
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.OpenModal(.Settings), mut c)
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        app.new_book.set("Work")
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.CreateBook, mut c)
+        assert app.pane == sheaf.app.Pane.Pages
+        assert app.pages.is_empty()
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.NewPage, mut c)
+        assert app.pages.len() == 1 && app.pages[0].book_name == "Work"
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        let work = app.pages[0].book_id.clone()
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.DeleteBook(work), mut c)
+        assert app.books.len() == 1
+        assert app.counts.trash == 1
+
+        // Tag chips filter To Do lines in the preview.
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.FilterTag("high"), mut c)
+        assert app.tag_filter == ["high"]
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.SetMode(.Preview), mut c)
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        sheaf.app.update(lib, mut app, sheaf.app.Msg.FilterTag("high"), mut c)
+        assert app.tag_filter.is_empty()
+    }
+}
+
+test "helpers: offsets, tags and markdown blocks" {
+    assert sheaf.app.pos_of("ab\ncd\n", 4) == (1, 1)
+    assert sheaf.app.pos_of("ab", 9) == (0, 2)
+    assert sheaf.app.parse_tags(" a, ,b ,") == ["a", "b"]
+    let b = sheaf.render.parse_md("# Title\n\nSome **bold** text\n\n```\ncode\n```")
+    assert b.len() == 3
+    assert b[0].kind == sheaf.render.MKind.Heading && b[0].level == 1
+    assert b[1].kind == sheaf.render.MKind.Para && b[1].runs.len() >= 2
+    assert b[2].kind == sheaf.render.MKind.Code
+}
+
+/// The page header's tag input, as the editor draws it.
+priv fn tag_input_id() -> ui.Id { ui.key("root").child("app").child("ws").child("body").child("ed").child("head").child("blk").child("tags").child("input") }

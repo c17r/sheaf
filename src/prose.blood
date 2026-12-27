@@ -1,0 +1,1669 @@
+/// Rendering for the preview pane: inline-styled markdown that wraps like the browser did,
+/// syntax-coloured code (One Dark / GitHub Light), the interactive PlainTasks list, a small
+/// LaTeX typesetter and a Mermaid flowchart / sequence diagram renderer.
+namespace sheaf.app
+
+// ---------------------------------------------------------------- inline flow
+
+/// How a paragraph of runs is set.
+@derive(Copy)
+pub struct Flow {
+    size: f32
+    lh: f32
+    face: u8 = ui.FACE_REGULAR
+    color: ui.Color
+    width: f32
+    /// Mono text (To Do rows): code runs get no pill.
+    mono: bool = false
+}
+
+priv struct Seg {
+    text: str
+    run: u64
+}
+
+priv fn run_font(r: sheaf.render.MRun, f: Flow) -> ui.Font {
+    if r.code { return mono(if f.mono { f.size } else { f.size * 0.88 }) }
+    if f.mono { return if r.bold { mono_bold(f.size) } else { mono(f.size) } }
+    if r.bold || f.face == ui.FACE_BOLD { return bold(f.size) }
+    if r.italic { return italic(f.size) }
+    if internal_link(r.link) { return medium(f.size) }
+    ui.Font.sized(f.size, f.face)
+}
+
+/// A link to another page (`.sheaf-internal-link`), as opposed to a URL or a file.
+priv fn internal_link(target: str) -> bool { target.starts_with("[[") || target.starts_with("sheaf://") }
+
+/// The browser's default link colour, which the old preview left ordinary links in.
+priv fn ua_link() -> ui.Color { rgb(0x0000eeu32) }
+
+/// Link text with its underline: an internal link's 1px dashed accent border at the bottom of
+/// the text, or the browser's solid underline just below the baseline.
+priv fn link_text(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, color: ui.Color, internal: bool, size: f32) {
+    let style = ts(mut v, font, color)
+    let w = v.measure_text(std.text.trim_end(text), font)
+    let line = v.style(ui.Style { bg: .Some(color) })
+    v.stack(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        v.text("t", text, style)
+        v.col("u", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if internal { 0.0 } else { size * 0.14 } } }) { mut v =>
+            if internal {
+                v.canvas_static("l", ui.Size { w, h: 1.0 }) { mut c =>
+                    c.line(ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(w, 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: color, dash_period: 6.0, dash_duty: 0.5 })
+                }
+            } else {
+                v.row("l", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(1.0), style: line }) { mut _v => }
+            }
+        }
+    }
+}
+
+priv fn is_space_only(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) != ' ' { return false } }
+    true
+}
+
+/// Splits `runs` into words (each keeping its trailing spaces) and packs them into lines.
+/// The index of the last space in `t`, or its length when there is none.
+priv fn last_space(t: str) -> u64 {
+    let i = t.len()
+    while i > 0 {
+        i -= 1
+        if t.byte(i) == ' ' { return i }
+    }
+    t.len()
+}
+
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn pack(mut v: ui.View<Msg>, runs: Vec<sheaf.render.MRun>, f: Flow) -> Vec<Vec<Seg>> {
+    let lines: Vec<Vec<Seg>> = []
+    let cur: Vec<Seg> = []
+    let x: f32 = 0.0
+    for ri in 0..runs.len() {
+        let r = runs[ri]
+        let font = run_font(r, f)
+        let pill: f32 = if r.code && !f.mono { 10.0 } else { 0.0 }
+        let t = r.text
+        let i: u64 = 0
+        while i < t.len() {
+            if t.byte(i) == '\n' {
+                lines.push(cur)
+                cur = []
+                x = 0.0
+                i += 1
+                continue
+            }
+            let ws = i
+            let j = i
+            while j < t.len() && t.byte(j) != ' ' && t.byte(j) != '\n' {
+                j += 1
+                // Like a browser, a hyphen after a letter or digit is a break opportunity, and so
+                // is an opening bracket after a closing one (`![name](url)` breaks before `(`).
+                if t.byte(j - 1) == '-' && j >= ws + 2 && is_alnum(t.byte(j - 2)) && j < t.len() && t.byte(j) != ' ' && t.byte(j) != '\n' { break }
+                if j < t.len() && (t.byte(j) == '(' || t.byte(j) == '[') && (t.byte(j - 1) == ']' || t.byte(j - 1) == ')') { break }
+            }
+            let k = j
+            while k < t.len() && t.byte(k) == ' ' { k += 1 }
+            let word = t[ws..k].clone()
+            let core_s = t[ws..j].clone()
+            i = k
+            if x == 0.0 && is_space_only(word) { continue }
+            let core = v.measure_text(core_s, font)
+            let full = v.measure_text(word, font)
+            let joins = cur.len() > 0 && cur[cur.len() - 1].run == ri
+            let extra = if joins { 0.0 } else { pill }
+            // A run that starts mid-word (`**Preview**,`) is glued to the previous one: no break
+            // between them, so on overflow the previous run's last word moves down too.
+            let glued = ws == 0 && cur.len() > 0 && !cur[cur.len() - 1].text.ends_with(" ")
+            if x > 0.0 && x + extra + core > f.width {
+                let carry: Vec<Seg> = []
+                let carry_w: f32 = 0.0
+                if glued {
+                    let li = cur.len() - 1
+                    let lt = cur[li].text.clone()
+                    let sp = last_space(lt)
+                    if sp < lt.len() {
+                        carry.push(Seg { text: lt[sp + 1..lt.len()].clone(), run: cur[li].run })
+                        cur[li].text = lt[0..sp + 1].clone()
+                    } else if li > 0 {
+                        carry.push(Seg { text: lt.clone(), run: cur[li].run })
+                        let _ = cur.pop() ?? Seg { text: "", run: 0 }
+                    }
+                    for c in carry {
+                        let cr = runs[c.run]
+                        carry_w += v.measure_text(c.text, run_font(cr, f)) + (if cr.code && !f.mono { 10.0 } else { 0.0 })
+                    }
+                }
+                lines.push(cur)
+                cur = carry
+                x = carry_w
+                if is_space_only(word) { continue }
+            }
+            let joins2 = cur.len() > 0 && cur[cur.len() - 1].run == ri
+            if joins2 {
+                let last = cur.len() - 1
+                cur[last].text = "${cur[last].text}$word"
+                x += full
+            } else {
+                cur.push(Seg { text: word, run: ri })
+                x += full + pill
+            }
+        }
+    }
+    if cur.len() > 0 || lines.is_empty() { lines.push(cur) }
+    lines
+}
+
+/// Draws `runs` wrapped to `f.width`, one row per line.
+pub fn flow(mut v: ui.View<Msg>, key: str, runs: Vec<sheaf.render.MRun>, f: Flow, st: St) {
+    // A little slack: glyph advances can round past the measured width.
+    let lines = pack(mut v, runs, Flow { width: f.width - 1.0, ..f })
+    v.col(key, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        for li in 0..lines.len() {
+            let line = lines[li]
+            v.row("r$li", ui.Box { w: .Fill, h: ui.Sizing.fixed(f.lh), align: .Center }) { mut v =>
+                for k in 0..line.len() {
+                    // The line's trailing space hangs past the edge, as in CSS: it takes no room.
+                    let sg = if k + 1 == line.len() { Seg { text: std.text.trim_end(line[k].text).clone(), run: line[k].run } } else { line[k].clone() }
+                    let r = runs[sg.run]
+                    let font = run_font(r, f)
+                    let color = if r.link.is_empty() { if r.strike { st.p.muted } else { f.color } } else if internal_link(r.link) { st.p.accent } else { ua_link() }
+                    let style = ts(mut v, font, color)
+                    if r.code && !f.mono {
+                        let pill = v.style(ui.Style { radius: 4.0, bg: .Some(st.p.subtle) })
+                        v.row("s$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(f.size * 0.88 * 1.25 + 4.0), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: pill }) { mut v =>
+                            v.text("t", std.text.trim_end(sg.text), style)
+                        }
+                        if sg.text.ends_with(" ") { gap(mut v, "g$k", v.measure_text(" ", sans(f.size)), 1.0) }
+                    } else if !r.link.is_empty() {
+                        let target = r.link.clone()
+                        v.row("s$k", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                            v.on_click(Msg.OpenLink(target.clone()))
+                            link_text(mut v, "t", sg.text, font, color, internal_link(target), f.size)
+                        }
+                    } else if r.strike {
+                        strike_text(mut v, "s$k", sg.text, style, f.lh, color)
+                    } else {
+                        v.text("s$k", sg.text, style)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Text with a line through it.
+pub fn strike_text(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId, lh: f32, color: ui.Color) {
+    let line = v.style(ui.Style { bg: .Some(color) })
+    v.stack(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        v.text("t", text, style)
+        v.col("x", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.row("l", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0), style: line }) { mut _v => }
+        }
+    }
+    let _ = lh
+}
+
+/// Plain text wrapped into at most `max` lines of `width`, the last ellipsized.
+pub fn wrap_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, max: u64) -> Vec<str> {
+    let f = Flow { size: font.size_pt, lh: 0.0, face: font.face, color: ui.Color.clear(), width }
+    let lines = pack(mut v, [sheaf.render.MRun { text: text.clone() }], f)
+    let out: Vec<str> = []
+    for li in 0..lines.len() {
+        if out.len() == max { break }
+        let t = ""
+        for sg in lines[li] { t = "$t${sg.text}" }
+        out.push(std.text.trim_end(t))
+    }
+    if lines.len() > max && max > 0 {
+        let last = out[max - 1].clone()
+        let cut = last
+        while cut.len() > 0 && v.measure_text("$cut...", font) > width {
+            let n = snap_char(cut, cut.len() - 1)
+            cut = cut[0..n].clone()
+        }
+        out[max - 1] = "${std.text.trim_end(cut)}..."
+    }
+    out
+}
+
+// ---------------------------------------------------------------- markdown
+
+priv fn heading_scale(level: u64) -> f32 {
+    match level {
+        1 => 1.75
+        2 => 1.38
+        3 => 1.15
+        _ => 1.0
+    }
+}
+
+/// The vertical margins (top, bottom) CSS gives a block.
+priv fn margins(b: sheaf.render.MBlock, size: f32) -> (f32, f32) {
+    match b.kind {
+        .Heading => {
+            let hs = size * heading_scale(b.level)
+            (hs * 1.25, hs * 0.5)
+        }
+        .Para => if b.depth > 0 { (0.0, 0.0) } else { (size * 0.65, size * 0.65) }
+        .Code => (size, size)
+        .Rule => (size * 0.8, size * 0.8)
+        .Table => (12.0, 12.0)
+        .Image => if b.depth > 0 { (0.0, 0.0) } else { (size * 0.65, size * 0.65) }
+    }
+}
+
+/// Renders markdown `src` at `width`; `imgs` holds the attachment images decoded so far.
+pub fn draw_md(mut v: ui.View<Msg>, key: str, src: str, width: f32, st: St, imgs: Vec<Img>) {
+    let blocks = sheaf.render.parse_md(src)
+    let size = st.prose
+    v.col(key, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        let prev_bottom: f32 = 0.0
+        let prev_depth: u64 = 0
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            let (top, bottom) = margins(b, size)
+            // A list starts and ends with the paragraph margin (.6em).
+            let t = if b.depth > 0 && prev_depth == 0 { size * 0.6 } else { top }
+            let pb = if b.depth == 0 && prev_depth > 0 { size * 0.6 } else { prev_bottom }
+            if i > 0 && !b.joined {
+                let space = if t > pb { t } else { pb }
+                if space > 0.0 { gap(mut v, "m$i", 1.0, space) }
+            }
+            prev_bottom = bottom
+            prev_depth = b.depth
+            let indent: f32 = if b.quote > 0 { 17.0 * b.quote.to_f32() } else { 0.0 }
+            if b.quote > 0 {
+                let bar = v.style(ui.Style { bg: .Some(st.p.accent) })
+                v.row("b$i", ui.Box { w: .Fill, style: st.quote }) { mut v =>
+                    v.col("bar", ui.Box { w: ui.Sizing.fixed(3.0), h: .Fill, style: bar }) { mut _v => }
+                    v.col("in", ui.Box { w: .Fill, pad: ui.Insets { left: 14.0, top: 4.0, right: 14.0, bottom: 4.0 } }) { mut v =>
+                        md_block(mut v, "x", b, width - indent - 28.0, st, st.p.text2, imgs)
+                    }
+                }
+            } else {
+                md_block(mut v, "b$i", b, width, st, st.p.text, imgs)
+            }
+        }
+    }
+}
+
+priv fn md_block(mut v: ui.View<Msg>, key: str, b: sheaf.render.MBlock, width: f32, st: St, color: ui.Color, imgs: Vec<Img>) {
+    let size = st.prose
+    match b.kind {
+        .Heading => {
+            let hs = size * heading_scale(b.level)
+            v.col(key, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                flow(mut v, "t", b.runs, Flow { size: hs, lh: hs * 1.3, face: ui.FACE_BOLD, color, width }, st)
+                if b.level == 2 {
+                    gap(mut v, "pad", 1.0, 4.0)
+                    hrule(mut v, "rule", st.rule)
+                }
+            }
+        }
+        .Para => {
+            if b.depth > 0 {
+                let lead = size * 1.5 * b.depth.to_f32()
+                let mk_w = size * 1.5
+                v.row(key, ui.Box { w: .Fill, align: .Start }) { mut v =>
+                    gap(mut v, "ind", lead - mk_w, 1.0)
+                    v.row("mk", ui.Box { w: ui.Sizing.fixed(mk_w), h: ui.Sizing.fixed(size * 1.7), align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                        let glyph = if b.marker == "•" { "•" } else { b.marker }
+                        let mstyle = if b.marker == "☐" || b.marker == "☑" { ts(mut v, sans(size), st.p.text2) } else { ts(mut v, if b.marker.ends_with(".") { sans(size) } else { bold(size) }, color) }
+                        v.text("m", glyph, mstyle)
+                    }
+                    flow(mut v, "t", b.runs, Flow { size, lh: size * 1.7, color, width: width - lead }, st)
+                }
+            } else {
+                flow(mut v, key, b.runs, Flow { size, lh: size * 1.7, color, width }, st)
+            }
+        }
+        .Code => {
+            v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(14.0, 12.0), style: st.pre }) { mut v =>
+                code_lines(mut v, "c", b.code, b.lang, size * 0.88, size * 0.88 * 1.55, false, 100000, st)
+            }
+        }
+        .Rule => { hrule(mut v, key, st.rule) }
+        .Table => { md_table(mut v, key, b, width, st) }
+        .Image => { md_image(mut v, key, b, width, st, imgs) }
+    }
+}
+
+priv fn find_img(imgs: Vec<Img>, id: str) -> Option<u64> {
+    for k in 0..imgs.len() { if imgs[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// An image as `.rendered-prose img` shows it: its natural size, at most the column wide,
+/// rounded 6px, sitting on the text baseline (so the line's descent shows below it).
+priv fn md_image(mut v: ui.View<Msg>, key: str, b: sheaf.render.MBlock, width: f32, st: St, imgs: Vec<Img>) {
+    let size = st.prose
+    let lead = if b.depth > 0 { size * 1.5 * b.depth.to_f32() } else { 0.0 }
+    let avail = width - lead
+    let id = sheaf.attachment_id(b.src) ?? ""
+    let found = if id.is_empty() { Option<u64>.None } else { find_img(imgs, id) }
+    // Not decoded yet: like a loading <img>, it takes no space until it arrives.
+    if !id.is_empty() && found is .None { return }
+    let below = size * 1.7 * 0.5 - size * 0.35
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Start, pad: ui.Insets { left: lead, top: 0.0, right: 0.0, bottom: below } }) { mut v =>
+        if found is .Some(k) && imgs[k].ok && imgs[k].w > 0.0 {
+            let e = imgs[k]
+            let w = if e.w > avail { avail } else { e.w }
+            let h = e.h * w / e.w
+            let style = v.style(ui.Style { radius: 6.0, clip_children: true })
+            v.image_styled("i", ui.Size { w, h }, e.image, style)
+        } else {
+            // A broken image: Chrome's icon and the alt text.
+            v.row("x", ui.Box { w: .Hug, h: ui.Sizing.fixed(size * 1.7), gap: 4.0, align: .Center }) { mut v =>
+                icon(mut v, "i", "photo", size * 0.9, st.p.muted)
+                if !b.alt.is_empty() { v.text("t", b.alt, ts(mut v, sans(size), st.p.muted)) }
+            }
+        }
+    }
+}
+
+priv fn runs_text(runs: Vec<sheaf.render.MRun>) -> str {
+    let t = ""
+    for r in runs { t = "$t${r.text}" }
+    t
+}
+
+priv fn md_table(mut v: ui.View<Msg>, key: str, b: sheaf.render.MBlock, width: f32, st: St) {
+    let size = st.prose * 0.92
+    let ncols: u64 = 0
+    for row in b.rows { if row.len() > ncols { ncols = row.len() } }
+    if ncols == 0 { return }
+    // Columns share the width in proportion to their widest cell, as auto table layout does.
+    let want: Vec<f32> = []
+    for c in 0..ncols {
+        let w: f32 = 40.0
+        for r in 0..b.rows.len() {
+            if c < b.rows[r].len() {
+                let m = v.measure_text(runs_text(b.rows[r][c]), if r == 0 { bold(size) } else { sans(size) }) + 22.0
+                if m > w { w = m }
+            }
+        }
+        want.push(w)
+    }
+    let total: f32 = 0.0
+    for w in want { total += w }
+    let avail = width - 2.0 - (ncols - 1).to_f32()
+    let grid = v.style(ui.Style { bg: .Some(st.p.strong) })
+    let head_bg = v.style(ui.Style { bg: .Some(st.p.subtle) })
+    let cell_bg = v.style(ui.Style { bg: .Some(st.p.editor) })
+    v.col(key, ui.Box { w: .Fill, gap: 1.0, pad: ui.Insets.all(1.0), style: grid }) { mut v =>
+        for r in 0..b.rows.len() {
+            v.row("r$r", ui.Box { w: .Fill, gap: 1.0, align: .Start }) { mut v =>
+                for c in 0..ncols {
+                    let cw = if total <= avail { if c + 1 == ncols { avail - (total - want[c]) } else { want[c] } } else { want[c] * avail / total }
+                    let w = if total <= avail && c + 1 == ncols { cw } else { cw }
+                    v.col("c$c", ui.Box { w: ui.Sizing.fixed(w), h: .Fill, pad: ui.Insets.xy(10.0, 6.0), style: if r == 0 { head_bg } else { cell_bg } }) { mut v =>
+                        let runs: Vec<sheaf.render.MRun> = if c < b.rows[r].len() { b.rows[r][c].clone() } else { [] }
+                        flow(mut v, "t", runs, Flow { size, lh: size * 1.5, face: if r == 0 { ui.FACE_BOLD } else { ui.FACE_REGULAR }, color: st.p.text, width: w - 20.0 }, st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- syntax colouring
+
+@derive(Copy, Eq, Show)
+pub enum Tk { Plain, Kw, Str, Num, Com, Func, Ty, Prop, Head, Mark, Strong, Link, Url }
+
+@derive(Copy, Eq, Show)
+pub struct Tok { at: u64, end: u64, kind: Tk }
+
+priv const KEYWORDS: [str; 108] = [
+    "abstract", "and", "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "crate", "def", "default",
+    "defer", "del", "do", "dyn", "elif", "else", "end", "enum", "except", "export", "extends", "extern", "false", "final",
+    "finally", "fn", "for", "from", "fun", "func", "function", "go", "goto", "if", "impl", "implements", "import", "in",
+    "instanceof", "interface", "is", "lambda", "let", "loop", "match", "mod", "module", "move", "mut", "namespace", "new",
+    "nil", "None", "not", "null", "of", "or", "override", "package", "pass", "priv", "private", "protected", "pub", "public",
+    "raise", "ref", "require", "return", "select", "self", "Self", "static", "struct", "super", "switch", "then", "this",
+    "throw", "throws", "trait", "True", "False", "true", "try", "type", "typeof", "undefined", "unsafe", "use", "val", "var",
+    "void", "when", "where", "while", "with", "yield", "readonly", "declare", "keyof", "satisfies", "needs", "fails"
+]
+
+priv const TYPES: [str; 30] = [
+    "string", "number", "boolean", "any", "unknown", "never", "bigint", "symbol", "object", "int", "i8", "i16", "i32", "i64",
+    "u8", "u16", "u32", "u64", "f32", "f64", "usize", "isize", "str", "bool", "char", "float", "double", "long", "byte", "Promise"
+]
+
+priv const SQL_WORDS: [str; 32] = [
+    "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "create", "table", "index", "drop",
+    "alter", "join", "left", "right", "inner", "outer", "on", "group", "by", "order", "having", "limit", "and", "or", "not",
+    "null", "as", "primary", "key"
+]
+
+priv fn is_ident_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' }
+priv fn is_ident(b: u8) -> bool { is_ident_start(b) || (b >= '0' && b <= '9') }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn in_list(w: str, list: [str]) -> bool {
+    for x in list { if x == w { return true } }
+    false
+}
+
+/// The comment marker family of a language: 0 `//` and `/* */`, 1 `#`, 2 `--`.
+priv fn comment_family(lang: str) -> u64 {
+    let l = std.text.lower(lang)
+    if l == "python" || l == "py" || l == "ruby" || l == "rb" || l == "shell" || l == "bash" || l == "sh" || l == "zsh" || l == "yaml" || l == "yml" || l == "toml" || l == "dockerfile" || l == "r" || l == "perl" || l == "makefile" { return 1 }
+    if l == "sql" || l == "sqlite" || l == "postgresql" || l == "lua" || l == "haskell" { return 2 }
+    0
+}
+
+/// Colours one line of source in `lang`; `state` carries an open block comment (1) or a
+/// markdown fence (2) across lines.
+pub fn highlight(line: str, lang: str, state: u64) -> (Vec<Tok>, u64) {
+    let l = std.text.lower(lang)
+    if l == "markdown" || l == "md" { return highlight_md(line, state) }
+    if l == "latex" || l == "tex" { return (highlight_tex(line), 0) }
+    if l == "mermaid" || l == "plaintext" || l == "text" || l.is_empty() || l == "todo" || l == "plain" { return ([Tok { at: 0, end: line.len(), kind: .Plain }], 0) }
+    let out: Vec<Tok> = []
+    let fam = comment_family(l)
+    let sql = l == "sql" || l == "sqlite" || l == "postgresql"
+    let n = line.len()
+    let i: u64 = 0
+    let st = state
+    let after_fn = false
+    let after_colon = false
+    // Leading identifier followed by ':' is a property (object literal / interface member).
+    let lead: u64 = 0
+    while lead < n && (line.byte(lead) == ' ' || line.byte(lead) == '\t') { lead += 1 }
+    while i < n {
+        if st == 1 {
+            let close = line.find_from("*/", i) ?? n
+            let end = if close < n { close + 2 } else { n }
+            out.push(Tok { at: i, end, kind: .Com })
+            i = end
+            if close < n { st = 0 }
+            continue
+        }
+        let b = line.byte(i)
+        if fam == 0 && b == '/' && i + 1 < n && line.byte(i + 1) == '/' { out.push(Tok { at: i, end: n, kind: .Com }); break }
+        if fam == 0 && b == '/' && i + 1 < n && line.byte(i + 1) == '*' { st = 1; continue }
+        if fam == 1 && b == '#' { out.push(Tok { at: i, end: n, kind: .Com }); break }
+        if fam == 2 && b == '-' && i + 1 < n && line.byte(i + 1) == '-' { out.push(Tok { at: i, end: n, kind: .Com }); break }
+        if b == '"' || b == '\'' || b == '`' {
+            let j = i + 1
+            while j < n && line.byte(j) != b {
+                if line.byte(j) == '\\' { j += 1 }
+                if b == '`' && j + 1 < n && line.byte(j) == '$' && line.byte(j + 1) == '{' {
+                    // Template interpolation: the string so far, then the expression.
+                    out.push(Tok { at: i, end: j, kind: .Str })
+                    let close = line.find_from("}", j) ?? n
+                    out.push(Tok { at: j, end: j + 2, kind: .Plain })
+                    let k = j + 2
+                    while k < close {
+                        let s0 = k
+                        if is_ident_start(line.byte(k)) {
+                            while k < close && is_ident(line.byte(k)) { k += 1 }
+                            out.push(Tok { at: s0, end: k, kind: .Prop })
+                        } else {
+                            k += 1
+                            out.push(Tok { at: s0, end: k, kind: .Plain })
+                        }
+                    }
+                    let ce = if close < n { close + 1 } else { n }
+                    out.push(Tok { at: close, end: ce, kind: .Plain })
+                    i = ce
+                    j = ce
+                    continue
+                }
+                j += 1
+            }
+            let end = if j < n { j + 1 } else { n }
+            if i < end { out.push(Tok { at: i, end, kind: .Str }) }
+            i = end
+            after_colon = false
+            continue
+        }
+        if is_digit(b) {
+            let j = i
+            while j < n && (is_ident(line.byte(j)) || line.byte(j) == '.') { j += 1 }
+            out.push(Tok { at: i, end: j, kind: .Num })
+            i = j
+            continue
+        }
+        if is_ident_start(b) {
+            let j = i
+            while j < n && is_ident(line.byte(j)) { j += 1 }
+            let w = line[i..j].clone()
+            let k = j
+            while k < n && line.byte(k) == ' ' { k += 1 }
+            let next = if k < n { line.byte(k) } else { 0u8 }
+            let prev = if i > 0 { line.byte(i - 1) } else { 0u8 }
+            let kind: Tk = if sql && in_list(std.text.lower(w), SQL_WORDS) { .Kw }
+                else if in_list(w, KEYWORDS) { .Kw }
+                else if after_fn { .Func }
+                else if in_list(w, TYPES) { .Ty }
+                else if next == '(' { .Func }
+                else if prev == '.' { .Prop }
+                else if i == lead && (next == ':' || (next == '?' && k + 1 < n && line.byte(k + 1) == ':')) && !(k + 1 < n && line.byte(k + 1) == ':') { .Prop }
+                else if after_colon || (b >= 'A' && b <= 'Z') { .Ty }
+                else { .Plain }
+            after_fn = w == "function" || w == "fn" || w == "def" || w == "func" || w == "fun" || w == "class" || w == "interface" || w == "struct" || w == "enum" || w == "type" || w == "trait"
+            if kind == Tk.Func && (w == "function") { after_fn = true }
+            // A declared class / interface name reads as a type.
+            out.push(Tok { at: i, end: j, kind: if kind == Tk.Func && i > 0 && (std.text.trim_end(line[0..i]).ends_with("class") || std.text.trim_end(line[0..i]).ends_with("interface") || std.text.trim_end(line[0..i]).ends_with("struct") || std.text.trim_end(line[0..i]).ends_with("enum") || std.text.trim_end(line[0..i]).ends_with("type") || std.text.trim_end(line[0..i]).ends_with("trait")) { .Ty } else { kind } })
+            after_colon = false
+            i = j
+            continue
+        }
+        after_fn = after_fn && b == ' '
+        if b == ':' { after_colon = true } else if b != ' ' && b != '<' && b != '[' && b != ']' && b != '|' { after_colon = false }
+        out.push(Tok { at: i, end: i + 1, kind: .Plain })
+        i += 1
+    }
+    (out, st)
+}
+
+priv fn highlight_md(line: str, state: u64) -> (Vec<Tok>, u64) {
+    let n = line.len()
+    let t = std.text.trim(line)
+    if t.starts_with("```") || t.starts_with("~~~") {
+        return ([Tok { at: 0, end: n, kind: .Mark }], if state == 2 { 0 } else { 2 })
+    }
+    if state == 2 { return ([Tok { at: 0, end: n, kind: .Plain }], 2) }
+    let hashes: u64 = 0
+    while hashes < n && line.byte(hashes) == '#' { hashes += 1 }
+    if hashes > 0 && hashes <= 6 && (hashes == n || line.byte(hashes) == ' ') {
+        return ([Tok { at: 0, end: n, kind: .Head }], 0)
+    }
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    if t.starts_with(">") {
+        let q = line.find_from(">", 0) ?? 0
+        out.push(Tok { at: 0, end: q + 1, kind: .Mark })
+        i = q + 1
+    }
+    while i < n {
+        let b = line.byte(i)
+        if b == '*' && i + 1 < n && line.byte(i + 1) == '*' {
+            let close = line.find_from("**", i + 2) ?? n
+            if close < n {
+                out.push(Tok { at: i, end: close + 2, kind: .Strong })
+                i = close + 2
+                continue
+            }
+        }
+        if b == '`' {
+            let close = line.find_from("`", i + 1) ?? n
+            if close < n {
+                out.push(Tok { at: i, end: close + 1, kind: .Plain })
+                i = close + 1
+                continue
+            }
+        }
+        if b == '[' {
+            let mid = line.find_from("](", i) ?? n
+            let close = if mid < n { line.find_from(")", mid) ?? n } else { n }
+            if close < n {
+                out.push(Tok { at: i, end: mid + 1, kind: .Link })
+                out.push(Tok { at: mid + 1, end: close + 1, kind: .Url })
+                i = close + 1
+                continue
+            }
+        }
+        out.push(Tok { at: i, end: i + 1, kind: .Plain })
+        i += 1
+    }
+    (out, 0)
+}
+
+priv fn highlight_tex(line: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' {
+            let j = i + 1
+            while j < n && ((line.byte(j) >= 'a' && line.byte(j) <= 'z') || (line.byte(j) >= 'A' && line.byte(j) <= 'Z')) { j += 1 }
+            if j == i + 1 && j < n { j += 1 }
+            // The legacy stex mode tags commands as `tagName`, a `typeName`: each theme's type colour.
+            out.push(Tok { at: i, end: j, kind: .Ty })
+            i = j
+            continue
+        }
+        if b == '%' { out.push(Tok { at: i, end: n, kind: .Com }); break }
+        if is_digit(b) { out.push(Tok { at: i, end: i + 1, kind: .Num }); i += 1; continue }
+        out.push(Tok { at: i, end: i + 1, kind: .Plain })
+        i += 1
+    }
+    out
+}
+
+/// The editor theme colours of `codemirrorThemes.ts`. `md` marks One Dark, the only theme
+/// whose highlight style also colours Markdown (headings, emphasis, links); the others style
+/// only code tokens, with bold keywords and italic comments.
+@derive(Copy)
+pub struct CodeColors { bg: ui.Color, fg: ui.Color, gutter_bg: ui.Color, gutter_fg: ui.Color, kw: ui.Color, st: ui.Color, num: ui.Color, com: ui.Color, func: ui.Color, ty: ui.Color, prop: ui.Color, heading: ui.Color, mark: ui.Color, md: bool, line_bg: ui.Color, gutter_line: ui.Color }
+
+priv fn theme_colors(bg: u32, fg: u32, gbg: u32, gfg: u32, kw: u32, st: u32, num: u32, com: u32, func: u32, ty: u32, line: u32, gline: u32) -> CodeColors {
+    CodeColors { bg: rgb(bg), fg: rgb(fg), gutter_bg: rgb(gbg), gutter_fg: rgb(gfg), kw: rgb(kw), st: rgb(st), num: rgb(num), com: rgb(com), func: rgb(func), ty: rgb(ty), prop: rgb(fg), heading: rgb(fg), mark: rgb(fg), md: false, line_bg: rgb(line), gutter_line: rgb(gline) }
+}
+
+/// The palette's own editor colours: One Dark in the dark theme, GitHub Light in the light one.
+pub fn pal_code_colors(q: Pal) -> CodeColors {
+    if q.dark {
+        CodeColors { bg: q.code_bg, fg: q.code_fg, gutter_bg: q.gutter_bg, gutter_fg: q.gutter_fg, kw: q.kw, st: q.st, num: q.num, com: q.com, func: q.func, ty: q.ty, prop: q.prop, heading: q.heading, mark: q.mark, md: true, line_bg: rgb(0x2b313du32), gutter_line: rgb(0x2c313au32) }
+    } else {
+        CodeColors { bg: q.code_bg, fg: q.code_fg, gutter_bg: q.gutter_bg, gutter_fg: q.gutter_fg, kw: q.kw, st: q.st, num: q.num, com: q.com, func: q.func, ty: q.ty, prop: q.code_fg, heading: q.code_fg, mark: q.code_fg, md: false, line_bg: rgb(0xf3f8fdu32), gutter_line: rgb(0xeaeff5u32) }
+    }
+}
+
+pub fn code_colors(s: State, p: Pal) -> CodeColors {
+    let t = s.settings.code_theme
+    if t == "dracula" { return theme_colors(0x282a36u32, 0xf8f8f2u32, 0x21222cu32, 0x6272a4u32, 0xff79c6u32, 0xf1fa8cu32, 0xbd93f9u32, 0x6272a4u32, 0x50fa7bu32, 0x8be9fdu32, 0x333644u32, 0x44475au32) }
+    if t == "solarized-light" { return theme_colors(0xfdf6e3u32, 0x586e75u32, 0xeee8d5u32, 0x93a1a1u32, 0x859900u32, 0x2aa198u32, 0xd33682u32, 0x93a1a1u32, 0x268bd2u32, 0x268bd2u32, 0xf5efdcu32, 0xeee8d5u32) }
+    if t == "solarized-dark" { return theme_colors(0x002b36u32, 0x93a1a1u32, 0x073642u32, 0x586e75u32, 0x859900u32, 0x2aa198u32, 0xd33682u32, 0x586e75u32, 0x268bd2u32, 0x268bd2u32, 0x04313cu32, 0x073642u32) }
+    let dark = if t == "one-dark" { true } else if t == "github-light" { false } else { p.dark }
+    pal_code_colors(if dark == p.dark { p } else { pal(dark) })
+}
+
+priv fn tok_color(k: Tk, c: CodeColors) -> ui.Color {
+    match k {
+        .Plain => c.fg
+        .Kw => c.kw
+        .Str => c.st
+        .Num => c.num
+        .Com => c.com
+        .Func => c.func
+        .Ty => c.ty
+        .Prop => c.prop
+        .Head => c.heading
+        .Mark => c.mark
+        .Strong => if c.md { c.st } else { c.fg }
+        .Link => if c.md { c.com } else { c.fg }
+        .Url => if c.md { rgb(0x56b6c2u32) } else { c.fg }
+    }
+}
+
+priv fn tok_font(k: Tk, size: f32, c: CodeColors) -> ui.Font {
+    match k {
+        .Head => if c.md { mono_bold(size) } else { mono(size) }
+        .Strong => if c.md { mono_bold(size) } else { mono(size) }
+        .Kw => if c.md { mono(size) } else { mono_bold(size) }
+        .Com => if c.md { mono(size) } else { mono_italic(size) }
+        _ => mono(size)
+    }
+}
+
+/// Merges adjacent tokens of one kind.
+priv fn merge(toks: Vec<Tok>) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    for t in toks {
+        if t.end <= t.at { continue }
+        if out.len() > 0 && out[out.len() - 1].kind == t.kind && out[out.len() - 1].end == t.at {
+            let last = out.len() - 1
+            out[last].end = t.end
+        } else {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Draws the visual rows `[from, to)` of one coloured source line.
+pub fn draw_tokens(mut v: ui.View<Msg>, key: str, line: str, toks: Vec<Tok>, from: u64, to: u64, size: f32, lh: f32, c: CodeColors) {
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+        if from >= to { v.text("e", " ", ts(mut v, mono(size), c.fg)) }
+        for k in 0..toks.len() {
+            let t = toks[k]
+            let a = if t.at > from { t.at } else { from }
+            let b = if t.end < to { t.end } else { to }
+            if a >= b { continue }
+            v.text("t$k", line[a..b].clone(), ts(mut v, tok_font(t.kind, size, c), tok_color(t.kind, c)))
+        }
+    }
+}
+
+/// Source lines in a code view: optional line numbers, colouring, and wrapping at `cols`.
+pub fn code_lines(mut v: ui.View<Msg>, key: str, src: str, lang: str, size: f32, lh: f32, numbers: bool, cols: u64, st: St) {
+    let c = if st.p.dark { CodeColors { bg: rgb(0x1e2430u32), fg: rgb(0xe2e8f0u32), gutter_bg: st.p.code_bg, gutter_fg: st.p.gutter_fg, kw: st.p.kw, st: st.p.st, num: st.p.num, com: st.p.com, func: st.p.func, ty: st.p.ty, prop: st.p.prop, heading: st.p.heading, mark: st.p.mark, md: true, line_bg: rgb(0x1e2430u32), gutter_line: st.p.code_bg } } else { CodeColors { bg: st.p.subtle, fg: st.p.text, gutter_bg: st.p.gutter_bg, gutter_fg: st.p.gutter_fg, kw: st.p.kw, st: st.p.st, num: st.p.num, com: st.p.com, func: st.p.func, ty: st.p.ty, prop: st.p.prop, heading: st.p.heading, mark: st.p.mark, md: false, line_bg: st.p.subtle, gutter_line: st.p.gutter_bg } }
+    colored_lines(mut v, key, src, lang, size, lh, numbers, cols, c)
+}
+
+pub fn colored_lines(mut v: ui.View<Msg>, key: str, src: str, lang: str, size: f32, lh: f32, numbers: bool, cols: u64, c: CodeColors) {
+    let lines = sheaf.tasks.split_lines(src)
+    let gw = v.measure_text("${lines.len()}", mono(size)) + 14.0
+    let gutter = ts(mut v, mono(size), c.gutter_fg)
+    v.col(key, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        let state: u64 = 0
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let (toks, next) = highlight(line, lang, state)
+            state = next
+            let rows = wrap_cols(line, cols)
+            let merged = merge(toks)
+            v.row("l$i", ui.Box { w: .Fill, align: .Start }) { mut v =>
+                if numbers {
+                    v.row("n", ui.Box { w: ui.Sizing.fixed(gw), h: ui.Sizing.fixed(lh), align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                        v.text("t", "${i + 1}", gutter)
+                    }
+                }
+                v.col("c", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                    for r in 0..rows.len() {
+                        let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
+                        draw_tokens(mut v, "r$r", line, merged, rows[r], to, size, lh, c)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The width of one monospace character at `size`.
+pub fn mono_cw(mut v: ui.View<Msg>, size: f32) -> f32 {
+    let w = v.measure_text("0000000000", mono(size))
+    if w <= 0.0 { size * 0.6 } else { w / 10.0 }
+}
+
+// ---------------------------------------------------------------- PlainTasks text
+
+/// The chip colours of a PlainTasks tag (`.pt-tag-*`): background, ink, bold.
+pub fn tag_colors(name: str, overdue: bool, p: Pal) -> (ui.Color, ui.Color, bool) {
+    match name {
+        "critical" => (p.critical_soft, p.critical, true)
+        "high" => (p.warning_soft, p.warning, true)
+        "low" => (p.subtle, p.muted, false)
+        "today" => (p.today_bg, p.today_fg, true)
+        "due" => if overdue { (p.danger_soft, p.danger, true) } else { (p.purple_soft, p.purple, false) }
+        "done" => (p.success_soft, p.success, false)
+        "lasted" => (p.success_soft, p.success, false)
+        "cancelled" => (p.danger_soft, p.danger, false)
+        "wasted" => (p.danger_soft, p.danger, false)
+        "started" => (p.meta_bg, p.meta_fg, false)
+        "toggle" => (p.meta_bg, p.meta_fg, false)
+        "created" => (p.meta_bg, p.meta_fg, false)
+        "est" => (p.meta_bg, p.meta_fg, false)
+        "project" => (p.subtle, p.muted, false)
+        _ => (p.subtle, p.accent_text, false)
+    }
+}
+
+/// A piece of task text: plain, an `@tag(...)` chip, or a URL.
+priv struct Piece { text: str, kind: u8, name: str = "" }
+
+priv fn task_pieces(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let n = text.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let at_word = i == 0 || text.byte(i - 1) == ' ' || text.byte(i - 1) == '('
+        if b == '@' && at_word && i + 1 < n && (is_ident(text.byte(i + 1)) || text.byte(i + 1) == '-') {
+            let j = i + 1
+            while j < n && (is_ident(text.byte(j)) || text.byte(j) == '-') { j += 1 }
+            let name = std.text.lower(text[i + 1..j])
+            if j < n && text.byte(j) == '(' {
+                let close = text.find_from(")", j) ?? n
+                if close < n { j = close + 1 }
+            }
+            if i > start { out.push(Piece { text: text[start..i].clone(), kind: 0 }) }
+            out.push(Piece { text: text[i..j].clone(), kind: 1, name })
+            i = j
+            start = j
+            continue
+        }
+        if at_word && (text.find_from("http://", i) ?? n) == i || at_word && (text.find_from("https://", i) ?? n) == i {
+            let j = i
+            while j < n && text.byte(j) != ' ' { j += 1 }
+            if i > start { out.push(Piece { text: text[start..i].clone(), kind: 0 }) }
+            out.push(Piece { text: text[i..j].clone(), kind: 2 })
+            i = j
+            start = j
+            continue
+        }
+        i += 1
+    }
+    if start < n { out.push(Piece { text: text[start..n].clone(), kind: 0 }) }
+    out
+}
+
+/// Task text with tag chips and links, wrapped to `width` in mono `size`.
+pub fn task_text(mut v: ui.View<Msg>, key: str, text: str, overdue: bool, status: Option<sheaf.tasks.Status>, size: f32, lh: f32, width: f32, st: St, on_tag: bool) {
+    let pieces = task_pieces(text)
+    let p = st.p
+    let ink = match status {
+        .Some(sheaf.tasks.Status.Done) => p.muted
+        .Some(sheaf.tasks.Status.Cancelled) => p.faint
+        _ => p.text
+    }
+    let struck = match status {
+        .Some(sheaf.tasks.Status.Done) => true
+        .Some(sheaf.tasks.Status.Cancelled) => true
+        _ => false
+    }
+    let cw = mono_cw(mut v, size)
+    let chip_cw = mono_cw(mut v, size * 0.9)
+    // Pack pieces (words of plain text, whole chips) into lines.
+    let words: Vec<Piece> = []
+    for pc in pieces {
+        if pc.kind != 0 { words.push(pc.clone()); continue }
+        let t = pc.text
+        let i: u64 = 0
+        while i < t.len() {
+            let j = i
+            while j < t.len() && t.byte(j) != ' ' { j += 1 }
+            while j < t.len() && t.byte(j) == ' ' { j += 1 }
+            words.push(Piece { text: t[i..j].clone(), kind: 0 })
+            i = j
+        }
+    }
+    let lines: Vec<Vec<Piece>> = []
+    let cur: Vec<Piece> = []
+    let x: f32 = 0.0
+    for w in words {
+        let chars = sheaf.char_count(w.text).to_f32()
+        let wd = if w.kind == 1 { chars * chip_cw + 13.0 } else { chars * cw }
+        let core = if w.kind == 1 { wd } else { sheaf.char_count(std.text.trim_end(w.text)).to_f32() * cw }
+        if x > 0.0 && x + core > width {
+            lines.push(cur)
+            cur = []
+            x = 0.0
+        }
+        cur.push(w.clone())
+        x += wd
+    }
+    lines.push(cur)
+    let plain = ts(mut v, mono(size), ink)
+    let link = ts(mut v, mono(size), p.accent)
+    v.col(key, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+        for li in 0..lines.len() {
+            v.row("r$li", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+                let line = lines[li]
+                for k in 0..line.len() {
+                    let pc = line[k]
+                    if pc.kind == 1 {
+                        let (bg, fg, heavy) = tag_colors(pc.name, overdue, p)
+                        let chip_style = v.style(ui.Style { radius: 4.0, bg: .Some(bg) })
+                        let text_style = ts(mut v, if heavy { mono_bold(size * 0.9) } else { mono(size * 0.9) }, fg)
+                        gap(mut v, "g$k", 3.0, 1.0)
+                        let name = pc.name.clone()
+                        v.row("c$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(size * 0.9 * 1.45), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: chip_style }) { mut v =>
+                            if on_tag { v.on_click(Msg.FilterTag(name.clone())) }
+                            v.text("t", std.text.trim_end(pc.text), text_style)
+                        }
+                        if pc.text.ends_with(" ") { gap(mut v, "s$k", cw, 1.0) }
+                    } else if pc.kind == 2 {
+                        let url = pc.text.clone()
+                        v.row("u$k", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                            v.on_click(Msg.OpenLink(url.clone()))
+                            v.text("t", pc.text, link)
+                            icon(mut v, "i", "arrow.up.right.square", 10.0, p.accent)
+                        }
+                    } else if struck {
+                        strike_text(mut v, "p$k", pc.text, plain, lh, ink)
+                    } else {
+                        v.text("p$k", pc.text, plain)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- LaTeX
+
+/// A typeset math node.
+priv struct MNode {
+    /// 0 symbol, 1 group, 2 fraction, 3 root, 4 scripts, 5 space, 6 big operator with limits.
+    kind: u8
+    text: str = ""
+    /// 0 variable (italic), 1 upright, 2 relation, 3 binary operator, 4 big symbol.
+    cls: u8 = 1
+    kids: Vec<MNode> = []
+    has_sup: bool = false
+    has_sub: bool = false
+    space: f32 = 0.0
+}
+
+priv fn greek(name: str) -> Option<(str, u8)> {
+    let v: str = match name {
+        "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" => "ϵ", "varepsilon" => "ε", "zeta" => "ζ", "eta" => "η"
+        "theta" => "θ", "vartheta" => "ϑ", "iota" => "ι", "kappa" => "κ", "lambda" => "λ", "mu" => "μ", "nu" => "ν", "xi" => "ξ"
+        "pi" => "π", "varpi" => "ϖ", "rho" => "ρ", "sigma" => "σ", "tau" => "τ", "upsilon" => "υ", "phi" => "ϕ", "varphi" => "φ"
+        "chi" => "χ", "psi" => "ψ", "omega" => "ω"
+        _ => ""
+    }
+    if !v.is_empty() { return .Some((v, 0u8)) }
+    let u: str = match name {
+        "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ", "Lambda" => "Λ", "Xi" => "Ξ", "Pi" => "Π", "Sigma" => "Σ", "Phi" => "Φ", "Psi" => "Ψ", "Omega" => "Ω"
+        "infty" => "∞", "partial" => "∂", "nabla" => "∇", "hbar" => "ℏ", "ell" => "ℓ", "emptyset" => "∅", "forall" => "∀", "exists" => "∃"
+        "cdots" => "⋯", "ldots" => "…", "dots" => "…", "prime" => "′", "angle" => "∠", "degree" => "°"
+        "lbrace" => "{", "rbrace" => "}", "langle" => "⟨", "rangle" => "⟩", "lfloor" => "⌊", "rfloor" => "⌋", "lceil" => "⌈", "rceil" => "⌉"
+        "|" => "‖", "{" => "{", "}" => "}"
+        _ => ""
+    }
+    if !u.is_empty() { return .Some((u, 1u8)) }
+    let r: str = match name {
+        "le" => "≤", "leq" => "≤", "ge" => "≥", "geq" => "≥", "neq" => "≠", "ne" => "≠", "approx" => "≈", "equiv" => "≡", "sim" => "∼"
+        "to" => "→", "rightarrow" => "→", "leftarrow" => "←", "Rightarrow" => "⇒", "Leftarrow" => "⇐", "iff" => "⟺", "implies" => "⟹"
+        "in" => "∈", "notin" => "∉", "subset" => "⊂", "subseteq" => "⊆", "supset" => "⊃", "mapsto" => "↦", "propto" => "∝", "ll" => "≪", "gg" => "≫"
+        _ => ""
+    }
+    if !r.is_empty() { return .Some((r, 2u8)) }
+    let b: str = match name {
+        "cdot" => "⋅", "times" => "×", "div" => "÷", "pm" => "±", "mp" => "∓", "cup" => "∪", "cap" => "∩", "wedge" => "∧", "vee" => "∨"
+        "circ" => "∘", "oplus" => "⊕", "otimes" => "⊗", "setminus" => "∖", "ast" => "∗"
+        _ => ""
+    }
+    if !b.is_empty() { return .Some((b, 3u8)) }
+    .None
+}
+
+priv fn big_op(name: str) -> str {
+    match name {
+        "sum" => "∑", "prod" => "∏", "coprod" => "∐", "int" => "∫", "iint" => "∬", "iiint" => "∭", "oint" => "∮"
+        "bigcup" => "⋃", "bigcap" => "⋂"
+        _ => ""
+    }
+}
+
+priv fn is_upright_fn(name: str) -> bool {
+    in_list(name, ["sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "exp", "lim", "max", "min", "sup", "inf", "det", "gcd", "arg", "deg", "dim", "ker", "sinh", "cosh", "tanh", "arcsin", "arccos", "arctan", "mod", "Pr"])
+}
+
+/// A tiny recursive-descent reader for the LaTeX math subset Sheaf previews.
+priv struct TexReader { src: str, i: u64 = 0 }
+
+priv fn tex_skip_ws(mut r: TexReader) {
+    while r.i < r.src.len() && (r.src.byte(r.i) == ' ' || r.src.byte(r.i) == '\n' || r.src.byte(r.i) == '\t') { r.i += 1 }
+}
+
+priv fn tex_name(mut r: TexReader) -> str {
+    // After a backslash.
+    let s = r.i
+    while r.i < r.src.len() && ((r.src.byte(r.i) >= 'a' && r.src.byte(r.i) <= 'z') || (r.src.byte(r.i) >= 'A' && r.src.byte(r.i) <= 'Z')) { r.i += 1 }
+    if r.i == s && r.i < r.src.len() { r.i += 1 }
+    r.src[s..r.i].clone()
+}
+
+/// One argument: a braced group or a single atom.
+priv fn tex_arg(mut r: TexReader) -> MNode {
+    tex_skip_ws(mut r)
+    if r.i < r.src.len() && r.src.byte(r.i) == '{' {
+        r.i += 1
+        let kids = tex_list(mut r, '}')
+        return MNode { kind: 1, kids }
+    }
+    tex_atom(mut r) ?? MNode { kind: 1 }
+}
+
+priv fn tex_atom(mut r: TexReader) -> Option<MNode> {
+    tex_skip_ws(mut r)
+    if r.i >= r.src.len() { return .None }
+    let b = r.src.byte(r.i)
+    if b == '{' {
+        r.i += 1
+        return .Some(MNode { kind: 1, kids: tex_list(mut r, '}') })
+    }
+    if b == '\\' {
+        r.i += 1
+        let name = tex_name(mut r)
+        match name {
+            "frac" => {
+                let num = tex_arg(mut r)
+                let den = tex_arg(mut r)
+                return .Some(MNode { kind: 2, kids: [num, den] })
+            }
+            "dfrac" => {
+                let num = tex_arg(mut r)
+                let den = tex_arg(mut r)
+                return .Some(MNode { kind: 2, kids: [num, den] })
+            }
+            "tfrac" => {
+                let num = tex_arg(mut r)
+                let den = tex_arg(mut r)
+                return .Some(MNode { kind: 2, kids: [num, den] })
+            }
+            "sqrt" => {
+                tex_skip_ws(mut r)
+                if r.i < r.src.len() && r.src.byte(r.i) == '[' {
+                    let close = r.src.find_from("]", r.i) ?? r.src.len()
+                    r.i = if close < r.src.len() { close + 1 } else { close }
+                }
+                return .Some(MNode { kind: 3, kids: [tex_arg(mut r)] })
+            }
+            "quad" => return .Some(MNode { kind: 5, space: 1.0 })
+            "qquad" => return .Some(MNode { kind: 5, space: 2.0 })
+            "," => return .Some(MNode { kind: 5, space: 0.17 })
+            ":" => return .Some(MNode { kind: 5, space: 0.22 })
+            ";" => return .Some(MNode { kind: 5, space: 0.28 })
+            " " => return .Some(MNode { kind: 5, space: 0.25 })
+            "!" => return .Some(MNode { kind: 5, space: 0.0 })
+            "left" => return tex_atom(mut r)
+            "right" => return tex_atom(mut r)
+            "big" => return tex_atom(mut r)
+            "Big" => return tex_atom(mut r)
+            "text" => {
+                let g = tex_arg(mut r)
+                return .Some(MNode { kind: 0, text: flat_text(g), cls: 1 })
+            }
+            "mathrm" => {
+                let g = tex_arg(mut r)
+                return .Some(MNode { kind: 0, text: flat_text(g), cls: 1 })
+            }
+            "operatorname" => {
+                let g = tex_arg(mut r)
+                return .Some(MNode { kind: 0, text: flat_text(g), cls: 1 })
+            }
+            "mathbf" => {
+                let g = tex_arg(mut r)
+                return .Some(MNode { kind: 0, text: flat_text(g), cls: 1 })
+            }
+            "mathbb" => {
+                let g = tex_arg(mut r)
+                let t = flat_text(g)
+                let m = match t { "R" => "ℝ", "N" => "ℕ", "Z" => "ℤ", "Q" => "ℚ", "C" => "ℂ", _ => t.clone() }
+                return .Some(MNode { kind: 0, text: m, cls: 1 })
+            }
+            "hat" => return .Some(tex_arg(mut r))
+            "bar" => return .Some(tex_arg(mut r))
+            "vec" => return .Some(tex_arg(mut r))
+            "tilde" => return .Some(tex_arg(mut r))
+            "dot" => return .Some(tex_arg(mut r))
+            "overline" => return .Some(tex_arg(mut r))
+            "mathit" => return .Some(tex_arg(mut r))
+            "displaystyle" => return .Some(MNode { kind: 5, space: 0.0 })
+            _ => {}
+        }
+        let op = big_op(name)
+        if !op.is_empty() { return .Some(MNode { kind: 0, text: op, cls: 4 }) }
+        if is_upright_fn(name) { return .Some(MNode { kind: 0, text: name, cls: 1 }) }
+        if greek(name) is .Some((t, cls)) { return .Some(MNode { kind: 0, text: t, cls }) }
+        return .Some(MNode { kind: 0, text: name, cls: 1 })
+    }
+    // One UTF-8 scalar.
+    let s = r.i
+    r.i += 1
+    while r.i < r.src.len() && (r.src.byte(r.i) & 0xC0u8) == 0x80u8 { r.i += 1 }
+    let t = r.src[s..r.i].clone()
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return .Some(MNode { kind: 0, text: t, cls: 0 }) }
+    if is_digit(b) {
+        let tt = t
+        while r.i < r.src.len() && (is_digit(r.src.byte(r.i)) || r.src.byte(r.i) == '.') {
+            tt = "$tt${r.src[r.i..r.i + 1]}"
+            r.i += 1
+        }
+        return .Some(MNode { kind: 0, text: tt, cls: 1 })
+    }
+    if b == '=' || b == '<' || b == '>' { return .Some(MNode { kind: 0, text: t, cls: 2 }) }
+    if b == '+' { return .Some(MNode { kind: 0, text: t, cls: 3 }) }
+    if b == '-' { return .Some(MNode { kind: 0, text: "−", cls: 3 }) }
+    if b == '*' { return .Some(MNode { kind: 0, text: "∗", cls: 3 }) }
+    if b == '\'' { return .Some(MNode { kind: 0, text: "′", cls: 1 }) }
+    .Some(MNode { kind: 0, text: t, cls: 1 })
+}
+
+priv fn flat_text(n: MNode) -> str {
+    if n.kind == 0 { return n.text.clone() }
+    let t = ""
+    for k in n.kids { t = "$t${flat_text(k)}" }
+    t
+}
+
+/// Atoms with their `^` / `_` scripts, until `close` (or the end).
+priv fn tex_list(mut r: TexReader, close: u8) -> Vec<MNode> {
+    let out: Vec<MNode> = []
+    loop {
+        tex_skip_ws(mut r)
+        if r.i >= r.src.len() { break }
+        let b = r.src.byte(r.i)
+        if close != 0u8 && b == close { r.i += 1; break }
+        if b == '}' { r.i += 1; continue }
+        if b == '^' || b == '_' {
+            r.i += 1
+            let arg = tex_arg(mut r)
+            let base = if out.is_empty() { MNode { kind: 1 } } else { out.pop() ?? MNode { kind: 1 } }
+            let node = if base.kind == 4 || base.kind == 6 { base } else {
+                let big = base.kind == 0 && base.cls == 4 && base.text != "∫" && base.text != "∮" && base.text != "∬"
+                MNode { kind: if big { 6 } else { 4 }, kids: [base, MNode { kind: 1 }, MNode { kind: 1 }] }
+            }
+            if b == '^' { node.kids[1] = arg; node.has_sup = true } else { node.kids[2] = arg; node.has_sub = true }
+            out.push(node)
+            continue
+        }
+        if tex_atom(mut r) is .Some(a) { out.push(a) }
+    }
+    out
+}
+
+pub fn parse_tex(src: str) -> Vec<MNode> {
+    let r = TexReader { src: std.text.trim(src) }
+    tex_list(mut r, 0u8)
+}
+
+priv fn math_font(n: MNode, size: f32) -> ui.Font {
+    match n.cls {
+        0 => ui.Font.sized(size, FACE_MATH_IT)
+        4 => ui.Font.sized(size * 1.5, FACE_MATH_SYM)
+        _ => ui.Font.sized(size, FACE_MATH)
+    }
+}
+
+/// Spacing around relations and binary operators (thick / medium math spaces).
+priv fn math_pad(n: MNode, size: f32, first: bool) -> f32 {
+    if n.kind != 0 { return 0.0 }
+    if n.cls == 2 { return size * 0.28 }
+    if n.cls == 3 && !first { return size * 0.22 }
+    0.0
+}
+
+/// The width a math node takes.
+priv fn math_w(mut v: ui.View<Msg>, n: MNode, size: f32) -> f32 {
+    match n.kind {
+        0 => v.measure_text(n.text, math_font(n, size)) + if n.cls == 4 { size * 0.1 } else { 0.0 }
+        1 => {
+            let w: f32 = 0.0
+            for k in 0..n.kids.len() { w += math_w(mut v, n.kids[k], size) + 2.0 * math_pad(n.kids[k], size, k == 0) }
+            w
+        }
+        2 => {
+            let a = math_w(mut v, n.kids[0], size * 0.85)
+            let b = math_w(mut v, n.kids[1], size * 0.85)
+            (if a > b { a } else { b }) + size * 0.3
+        }
+        3 => math_w(mut v, n.kids[0], size) + size * 0.75
+        4 => {
+            let base = math_w(mut v, n.kids[0], size)
+            let sup = if n.has_sup { math_w(mut v, n.kids[1], size * 0.7) } else { 0.0 }
+            let sub = if n.has_sub { math_w(mut v, n.kids[2], size * 0.7) } else { 0.0 }
+            base + (if sup > sub { sup } else { sub }) + 1.0
+        }
+        5 => n.space * size
+        _ => {
+            let base = math_w(mut v, n.kids[0], size)
+            let sup = if n.has_sup { math_w(mut v, n.kids[1], size * 0.7) } else { 0.0 }
+            let sub = if n.has_sub { math_w(mut v, n.kids[2], size * 0.7) } else { 0.0 }
+            let m = if base > sup { base } else { sup }
+            if m > sub { m } else { sub }
+        }
+    }
+}
+
+/// The height a math node takes.
+priv fn math_h(mut v: ui.View<Msg>, n: MNode, size: f32) -> f32 {
+    match n.kind {
+        0 => if n.cls == 4 { size * 1.9 } else { size * 1.25 }
+        1 => {
+            let h: f32 = size * 1.25
+            for k in n.kids { let kh = math_h(mut v, k, size); if kh > h { h = kh } }
+            h
+        }
+        2 => math_h(mut v, n.kids[0], size * 0.85) + math_h(mut v, n.kids[1], size * 0.85) + 6.0
+        3 => math_h(mut v, n.kids[0], size) + 3.0
+        4 => math_h(mut v, n.kids[0], size) + size * 0.5
+        5 => 1.0
+        _ => {
+            let h = math_h(mut v, n.kids[0], size)
+            h + (if n.has_sup { math_h(mut v, n.kids[1], size * 0.7) } else { 0.0 }) + (if n.has_sub { math_h(mut v, n.kids[2], size * 0.7) } else { 0.0 })
+        }
+    }
+}
+
+priv fn draw_math(mut v: ui.View<Msg>, key: str, n: MNode, size: f32, ink: ui.Color, first: bool) {
+    match n.kind {
+        0 => {
+            let pad = math_pad(n, size, first)
+            v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+                v.text("t", n.text, ts(mut v, math_font(n, size), ink))
+            }
+        }
+        1 => {
+            v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                for k in 0..n.kids.len() { draw_math(mut v, "k$k", n.kids[k], size, ink, k == 0) }
+            }
+        }
+        2 => {
+            let w = math_w(mut v, n, size)
+            let rule = v.style(ui.Style { bg: .Some(ink) })
+            v.col(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0, pad: ui.Insets.xy(size * 0.12, 0.0) }) { mut v =>
+                draw_math(mut v, "n", n.kids[0], size * 0.85, ink, true)
+                v.row("r", ui.Box { w: ui.Sizing.fixed(w - size * 0.24), h: ui.Sizing.fixed(1.0), style: rule }) { mut _v => }
+                draw_math(mut v, "d", n.kids[1], size * 0.85, ink, true)
+            }
+        }
+        3 => {
+            let w = math_w(mut v, n.kids[0], size)
+            let rule = v.style(ui.Style { bg: .Some(ink) })
+            let h = math_h(mut v, n.kids[0], size)
+            v.row(key, ui.Box { w: .Hug, h: .Hug, align: .End }) { mut v =>
+                v.text("rad", "√", ts(mut v, ui.Font.sized(h * 0.86, FACE_MATH), ink))
+                v.col("b", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.row("r", ui.Box { w: ui.Sizing.fixed(w + 2.0), h: ui.Sizing.fixed(1.0), style: rule }) { mut _v => }
+                    draw_math(mut v, "x", n.kids[0], size, ink, true)
+                }
+            }
+        }
+        4 => {
+            let bh = math_h(mut v, n.kids[0], size)
+            v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                draw_math(mut v, "base", n.kids[0], size, ink, first)
+                v.col("s", ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+                    if n.has_sup { draw_math(mut v, "up", n.kids[1], size * 0.7, ink, true) } else { gap(mut v, "up", 1.0, bh * 0.5) }
+                    gap(mut v, "mid", 1.0, if n.has_sup && n.has_sub { bh * 0.35 } else { bh * 0.15 })
+                    if n.has_sub { draw_math(mut v, "dn", n.kids[2], size * 0.7, ink, true) } else { gap(mut v, "dn", 1.0, bh * 0.5) }
+                }
+            }
+        }
+        5 => { gap(mut v, key, n.space * size, 1.0) }
+        _ => {
+            v.col(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 0.0, pad: ui.Insets.xy(size * 0.15, 0.0) }) { mut v =>
+                if n.has_sup { draw_math(mut v, "up", n.kids[1], size * 0.7, ink, true) }
+                draw_math(mut v, "op", n.kids[0], size, ink, true)
+                if n.has_sub { draw_math(mut v, "dn", n.kids[2], size * 0.7, ink, true) }
+            }
+        }
+    }
+}
+
+/// Typesets a display-math LaTeX cell, centred.
+pub fn draw_latex(mut v: ui.View<Msg>, key: str, src: str, st: St) {
+    let nodes = parse_tex(src)
+    let size = st.prose * 1.21
+    v.row(key, ui.Box { w: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+        draw_math(mut v, "m", MNode { kind: 1, kids: nodes }, size, st.p.text, true)
+    }
+}
+
+// ---------------------------------------------------------------- Mermaid
+
+priv struct GNode { id: str, label: str, shape: u8 = 0, rank: u64 = 0, order: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+priv struct GEdge { from: u64, to: u64, label: str = "", dashed: bool = false, arrow: bool = true }
+
+priv fn unquote(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { t[1..t.len() - 1].clone() } else { t }
+}
+
+/// Reads `A["label"]`, `B{"x"}`, `C(x)`, `D((x))` or a bare id at the start of `s`;
+/// returns the node index and the rest of the text.
+priv fn read_node(s: str, mut nodes: Vec<GNode>, state_diagram: bool, is_target: bool) -> Option<(u64, str)> {
+    let t = std.text.trim_start(s)
+    if t.is_empty() { return .None }
+    let i: u64 = 0
+    if t.starts_with("[*]") {
+        i = 3
+        let id = if is_target { "[*]end" } else { "[*]start" }
+        for k in 0..nodes.len() { if nodes[k].id == id { return .Some((k, t[i..t.len()].clone())) } }
+        nodes.push(GNode { id, label: "", shape: if is_target { 5u8 } else { 4u8 } })
+        return .Some((nodes.len() - 1, t[i..t.len()].clone()))
+    }
+    while i < t.len() && (is_ident(t.byte(i)) || t.byte(i) == '-' && i + 1 < t.len() && is_ident(t.byte(i + 1)) && !(t.byte(i + 1) == '-')) { i += 1 }
+    if i == 0 { return .None }
+    let id = t[0..i].clone()
+    let label = id.clone()
+    let shape: u8 = 0
+    let rest = t[i..t.len()].clone()
+    let pairs = [("((", "))", 3u8), ("([", "])", 1u8), ("[(", ")]", 0u8), ("[[", "]]", 0u8), ("[", "]", 0u8), ("(", ")", 1u8), ("{", "}", 2u8), (">", "]", 0u8)]
+    for pr in pairs {
+        if rest.starts_with(pr.0) {
+            let close = rest.find_from(pr.1, pr.0.len()) ?? rest.len()
+            if close < rest.len() {
+                label = unquote(rest[pr.0.len()..close])
+                shape = pr.2
+                rest = rest[close + pr.1.len()..rest.len()].clone()
+                break
+            }
+        }
+    }
+    for k in 0..nodes.len() {
+        if nodes[k].id == id {
+            if label != id { nodes[k].label = label.clone(); nodes[k].shape = shape }
+            return .Some((k, rest))
+        }
+    }
+    let _ = state_diagram
+    nodes.push(GNode { id, label, shape })
+    .Some((nodes.len() - 1, rest))
+}
+
+/// Reads an edge operator (`-->`, `---`, `-.->`, `==>`, `--text-->`, `-->|text|`, ER `||--o{`).
+priv fn read_edge(s: str) -> Option<(str, bool, bool, str)> {
+    let t = std.text.trim_start(s)
+    let i: u64 = 0
+    // ER cardinality markers.
+    while i < t.len() && (t.byte(i) == '|' || t.byte(i) == 'o' || t.byte(i) == '}' || t.byte(i) == '{') && i < 2 { i += 1 }
+    let start = i
+    while i < t.len() && (t.byte(i) == '-' || t.byte(i) == '=' || t.byte(i) == '.' || t.byte(i) == '>' || t.byte(i) == '<') { i += 1 }
+    if i == start { return .None }
+    let op = t[start..i].clone()
+    if !op.contains("--") && !op.contains("==") && !op.contains(".-") && !op.contains("-.") { return .None }
+    let dashed = op.contains(".")
+    let arrow = op.ends_with(">")
+    // ER: closing cardinality.
+    while i < t.len() && (t.byte(i) == '|' || t.byte(i) == 'o' || t.byte(i) == '}' || t.byte(i) == '{') { i += 1 }
+    let rest = t[i..t.len()].clone()
+    let label = ""
+    let rt = std.text.trim_start(rest)
+    if rt.starts_with("|") {
+        let close = rt.find_from("|", 1) ?? rt.len()
+        if close < rt.len() {
+            label = unquote(rt[1..close])
+            rest = rt[close + 1..rt.len()].clone()
+        }
+    }
+    .Some((rest, dashed, arrow || op.contains("=="), label))
+}
+
+priv fn parse_graph(src: str) -> (Vec<GNode>, Vec<GEdge>, bool) {
+    let nodes: Vec<GNode> = []
+    let edges: Vec<GEdge> = []
+    let lines = sheaf.tasks.split_lines(src)
+    let horizontal = true
+    let state = false
+    let er = false
+    for li in 0..lines.len() {
+        let line = std.text.trim(lines[li])
+        if line.is_empty() || line.starts_with("%%") { continue }
+        if li == 0 || line.starts_with("flowchart") || line.starts_with("graph") || line.starts_with("stateDiagram") || line.starts_with("erDiagram") {
+            let low = std.text.lower(line)
+            if line.starts_with("stateDiagram") { state = true; horizontal = false; continue }
+            if line.starts_with("erDiagram") { er = true; horizontal = true; continue }
+            if line.starts_with("flowchart") || line.starts_with("graph") {
+                horizontal = low.contains(" lr") || low.contains(" rl")
+                continue
+            }
+        }
+        if line.starts_with("classDef") || line.starts_with("class ") || line.starts_with("style") || line.starts_with("subgraph") || line == "end" || line.starts_with("direction") { continue }
+        // Label after ':' (state and ER diagrams).
+        let body = line.clone()
+        let tail = ""
+        if state || er {
+            let colon = line.find_from(":", 0) ?? line.len()
+            if colon < line.len() {
+                body = line[0..colon].clone()
+                tail = std.text.trim(line[colon + 1..line.len()])
+            }
+        }
+        let .Some((a, rest0)) = read_node(body, mut nodes, state, false) else { continue }
+        let from = a
+        let rest = rest0
+        loop {
+            let .Some((after, dashed, arrow, label)) = read_edge(rest) else { break }
+            let .Some((b, more)) = read_node(after, mut nodes, state, true) else { break }
+            edges.push(GEdge { from, to: b, label: if label.is_empty() { tail.clone() } else { label }, dashed, arrow: arrow || state })
+            from = b
+            rest = more
+        }
+    }
+    (nodes, edges, horizontal)
+}
+
+/// Draws a flowchart, state or ER diagram with a layered layout.
+priv fn draw_graph(mut v: ui.View<Msg>, key: str, src: str, width: f32, st: St) {
+    let (nodes, edges, horizontal) = parse_graph(src)
+    if nodes.is_empty() {
+        v.text(key, "Unsupported diagram", ts(mut v, mono(12.0), st.p.danger))
+        return
+    }
+    // Laid out at Mermaid's own metrics (16px labels, 50px rank and node spacing), then scaled
+    // the way the web preview showed it: the SVG's `width="100%"` resolved to the 300px
+    // default of a replaced element, so every diagram was drawn at most 300pt wide.
+    let fs: f32 = 16.0
+    let font = sans(fs)
+    // Ranks: longest path from the sources.
+    for _pass in 0..nodes.len() {
+        for e in edges {
+            if e.from != e.to && nodes[e.to].rank < nodes[e.from].rank + 1 && nodes[e.from].rank + 1 < nodes.len() + 1 {
+                nodes[e.to].rank = nodes[e.from].rank + 1
+            }
+        }
+    }
+    let ranks: u64 = 0
+    for n in nodes { if n.rank + 1 > ranks { ranks = n.rank + 1 } }
+    for k in 0..nodes.len() {
+        let w = if nodes[k].shape >= 4u8 { 14.0 } else { v.measure_text(nodes[k].label, font) + 60.0 }
+        nodes[k].w = if nodes[k].shape == 2u8 { w + 30.0 } else { w }
+        nodes[k].h = if nodes[k].shape >= 4u8 { 14.0 } else if nodes[k].shape == 2u8 { 80.0 } else { 54.0 }
+    }
+    let gap_rank: f32 = 50.0
+    let gap_node: f32 = 50.0
+    // Rank extents.
+    let rank_size: Vec<f32> = []
+    let rank_span: Vec<f32> = []
+    let counts: Vec<u64> = []
+    for _r in 0..ranks { rank_size.push(0.0); rank_span.push(0.0); counts.push(0) }
+    for k in 0..nodes.len() {
+        let r = nodes[k].rank
+        nodes[k].order = counts[r]
+        counts[r] += 1
+        let along = if horizontal { nodes[k].w } else { nodes[k].h }
+        let across = if horizontal { nodes[k].h } else { nodes[k].w }
+        if along > rank_size[r] { rank_size[r] = along }
+        rank_span[r] += across + (if counts[r] > 1 { gap_node } else { 0.0 })
+    }
+    let span: f32 = 0.0
+    for x in rank_span { if x > span { span = x } }
+    let pos: f32 = 0.0
+    let starts: Vec<f32> = []
+    for r in 0..ranks {
+        starts.push(pos)
+        pos += rank_size[r] + gap_rank
+    }
+    let total_along = pos - gap_rank
+    let cur: Vec<f32> = []
+    for r in 0..ranks { cur.push((span - rank_span[r]) / 2.0) }
+    for k in 0..nodes.len() {
+        let r = nodes[k].rank
+        let across = if horizontal { nodes[k].h } else { nodes[k].w }
+        let along = if horizontal { nodes[k].w } else { nodes[k].h }
+        let a = starts[r] + (rank_size[r] - along) / 2.0
+        if horizontal { nodes[k].x = a; nodes[k].y = cur[r] } else { nodes[k].x = cur[r]; nodes[k].y = a }
+        cur[r] += across + gap_node
+    }
+    let nat_pad: f32 = 8.0
+    let nat_w = (if horizontal { total_along } else { span }) + nat_pad * 2.0
+    let nat_h = (if horizontal { span } else { total_along }) + nat_pad * 2.0
+    let fit = fmin(300.0, width)
+    let zk = if nat_w > fit { fit / nat_w } else { 1.0 }
+    for i in 0..nodes.len() {
+        nodes[i].x = nodes[i].x * zk
+        nodes[i].y = nodes[i].y * zk
+        nodes[i].w = nodes[i].w * zk
+        nodes[i].h = nodes[i].h * zk
+    }
+    let pad = nat_pad * zk
+    let gw = nat_w * zk
+    let gh = nat_h * zk
+    let dark = st.p.dark
+    let fill = if dark { rgb(0x1f2020u32) } else { rgb(0xececffu32) }
+    let stroke = if dark { rgb(0xccccccu32) } else { rgb(0x9370dbu32) }
+    let line_ink = if dark { rgb(0xd3d3d3u32) } else { rgb(0x333333u32) }
+    let text_ink = if dark { rgb(0xccccccu32) } else { rgb(0x333333u32) }
+    let label_bg = if dark { rgba(0x585858u32, 0.6) } else { rgba(0xe8e8e8u32, 0.8) }
+    let node_text = ts(mut v, sans(fs * zk), text_ink)
+    let edge_font = sans(14.0 * zk)
+    let edge_text = ts(mut v, edge_font, text_ink)
+    let lw_edge = fmax(2.0 * zk, 0.75)
+    let ah = 8.0 * zk
+    let aw = 4.5 * zk
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(gw), h: ui.Sizing.fixed(gh) }) { mut v =>
+        v.canvas_static("edges", ui.Size { w: gw, h: gh }) { mut c =>
+            for e in edges {
+                let a = nodes[e.from]
+                let b = nodes[e.to]
+                // Like Mermaid's basis curves, an edge to a node well off the source's axis leaves
+                // through the source's top or bottom side rather than its far end.
+                let bc = if horizontal { b.y + b.h / 2.0 } else { b.x + b.w / 2.0 }
+                let off_axis = if horizontal { bc < a.y || bc > a.y + a.h } else { bc < a.x || bc > a.x + a.w }
+                let (p0, p1) = if horizontal {
+                    let start = if !off_axis { ui.canvas.Pt.new(a.x + a.w + pad, a.y + a.h / 2.0 + pad) } else if bc < a.y { ui.canvas.Pt.new(a.x + a.w * 0.7 + pad, a.y + pad) } else { ui.canvas.Pt.new(a.x + a.w * 0.7 + pad, a.y + a.h + pad) }
+                    (start, ui.canvas.Pt.new(b.x + pad, b.y + b.h / 2.0 + pad))
+                } else {
+                    let start = if !off_axis { ui.canvas.Pt.new(a.x + a.w / 2.0 + pad, a.y + a.h + pad) } else if bc < a.x { ui.canvas.Pt.new(a.x + pad, a.y + a.h * 0.7 + pad) } else { ui.canvas.Pt.new(a.x + a.w + pad, a.y + a.h * 0.7 + pad) }
+                    (start, ui.canvas.Pt.new(b.x + b.w / 2.0 + pad, b.y + pad))
+                }
+                let style = ui.canvas.StrokeStyle { width: lw_edge, ink: line_ink, dash_period: if e.dashed { 6.0 * zk } else { 0.0 }, dash_duty: 0.55 }
+                let end = if horizontal { ui.canvas.Pt.new(p1.x - ah * 0.8, p1.y) } else { ui.canvas.Pt.new(p1.x, p1.y - ah * 0.8) }
+                let c1 = if off_axis {
+                    if horizontal { ui.canvas.Pt.new(p0.x + (end.x - p0.x) * 0.15, p0.y + (end.y - p0.y) * 0.75) } else { ui.canvas.Pt.new(p0.x + (end.x - p0.x) * 0.75, p0.y + (end.y - p0.y) * 0.15) }
+                } else if horizontal { ui.canvas.Pt.new((p0.x + end.x) / 2.0, p0.y) } else { ui.canvas.Pt.new(p0.x, (p0.y + end.y) / 2.0) }
+                let c2 = if horizontal { ui.canvas.Pt.new((p0.x + end.x) / 2.0, end.y) } else { ui.canvas.Pt.new(end.x, (p0.y + end.y) / 2.0) }
+                c.cubic_bezier(p0, c1, c2, end, style)
+                if e.arrow {
+                    if horizontal {
+                        c.tri_solid(ui.canvas.Pt.new(p1.x, p1.y), ui.canvas.Pt.new(p1.x - ah, p1.y - aw), ui.canvas.Pt.new(p1.x - ah, p1.y + aw), line_ink, 0u32)
+                    } else {
+                        c.tri_solid(ui.canvas.Pt.new(p1.x, p1.y), ui.canvas.Pt.new(p1.x - aw, p1.y - ah), ui.canvas.Pt.new(p1.x + aw, p1.y - ah), line_ink, 0u32)
+                    }
+                }
+            }
+            // Diamonds.
+            for n in nodes {
+                if n.shape != 2u8 { continue }
+                let cx = n.x + n.w / 2.0 + pad
+                let cy = n.y + n.h / 2.0 + pad
+                let top = ui.canvas.Pt.new(cx, n.y + pad)
+                let right = ui.canvas.Pt.new(n.x + n.w + pad, cy)
+                let bottom = ui.canvas.Pt.new(cx, n.y + n.h + pad)
+                let left = ui.canvas.Pt.new(n.x + pad, cy)
+                c.tri_solid(top, right, bottom, fill, 0u32)
+                c.tri_solid(top, bottom, left, fill, 0u32)
+                let s1 = ui.canvas.StrokeStyle { width: 1.0, ink: stroke }
+                c.line(top, right, s1)
+                c.line(right, bottom, s1)
+                c.line(bottom, left, s1)
+                c.line(left, top, s1)
+            }
+        }
+        for k in 0..nodes.len() {
+            let n = nodes[k]
+            let style = match n.shape {
+                1u8 => v.style(ui.Style { bg: .Some(fill), radius: n.h / 2.0, border_w: 1.0, border: .Some(stroke) })
+                2u8 => v.style(ui.Style {})
+                3u8 => v.style(ui.Style { bg: .Some(fill), radius: n.h, border_w: 1.0, border: .Some(stroke) })
+                4u8 => v.style(ui.Style { bg: .Some(line_ink), radius: 7.0 })
+                5u8 => v.style(ui.Style { bg: .Some(line_ink), radius: 7.0, border_w: 3.0, border: .Some(fill) })
+                _ => v.style(ui.Style { bg: .Some(fill), radius: 0.0, border_w: 1.0, border: .Some(stroke) })
+            }
+            v.col("n$k", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: n.x + pad, top: n.y + pad, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("b", ui.Box { w: ui.Sizing.fixed(n.w), h: ui.Sizing.fixed(n.h), align: .Center, justify: .Center, style }) { mut v =>
+                    if !n.label.is_empty() { v.text("t", n.label, node_text) }
+                }
+            }
+        }
+        for k in 0..edges.len() {
+            let e = edges[k]
+            if e.label.is_empty() { continue }
+            let a = nodes[e.from]
+            let b = nodes[e.to]
+            let lw = v.measure_text(e.label, edge_font) + 8.0 * zk
+            let mx = if horizontal { (a.x + a.w + b.x) / 2.0 } else { (a.x + a.w / 2.0 + b.x + b.w / 2.0) / 2.0 }
+            let my = if horizontal { (a.y + a.h / 2.0 + b.y + b.h / 2.0) / 2.0 } else { (a.y + a.h + b.y) / 2.0 }
+            let lbg = v.style(ui.Style { bg: .Some(label_bg), radius: 2.0 })
+            v.col("e$k", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx + pad - lw / 2.0, top: my + pad - 12.0 * zk, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("b", ui.Box { w: ui.Sizing.fixed(lw), h: ui.Sizing.fixed(24.0 * zk), align: .Center, justify: .Center, style: lbg }) { mut v =>
+                    v.text("t", e.label, edge_text)
+                }
+            }
+        }
+    }
+}
+
+/// Draws a sequence diagram: participants, lifelines and messages.
+priv fn draw_sequence(mut v: ui.View<Msg>, key: str, src: str, st: St) {
+    let parts: Vec<str> = []
+    let msgs: Vec<(u64, u64, str, bool)> = []
+    for raw in sheaf.tasks.split_lines(src) {
+        let line = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("sequenceDiagram") || line.starts_with("%%") { continue }
+        if line.starts_with("participant ") || line.starts_with("actor ") {
+            let name = std.text.trim(line[(line.find_from(" ", 0) ?? 0) + 1..line.len()])
+            let alias = if name.contains(" as ") { std.text.trim(name[(name.find_from(" as ", 0) ?? 0) + 4..name.len()]) } else { name }
+            let dup = false
+            for p in parts { if p == alias { dup = true } }
+            if !dup { parts.push(alias) }
+            continue
+        }
+        let ops = ["-->>", "->>", "-->", "->", "--x", "-x"]
+        for op in ops {
+            let at = line.find_from(op, 0) ?? line.len()
+            if at < line.len() {
+                let a = std.text.trim(line[0..at])
+                let rest = line[at + op.len()..line.len()].clone()
+                let colon = rest.find_from(":", 0) ?? rest.len()
+                let b = std.text.trim(rest[0..colon])
+                let text = if colon < rest.len() { std.text.trim(rest[colon + 1..rest.len()]) } else { "" }
+                let ia = std.u64.MAX
+                let ib = std.u64.MAX
+                for k in 0..parts.len() { if parts[k] == a { ia = k }; if parts[k] == b { ib = k } }
+                if ia == std.u64.MAX { parts.push(a.clone()); ia = parts.len() - 1 }
+                if ib == std.u64.MAX { parts.push(b.clone()); ib = parts.len() - 1 }
+                msgs.push((ia, ib, text, op.starts_with("--")))
+                break
+            }
+        }
+    }
+    if parts.is_empty() { return }
+    let font = sans(12.0)
+    let col_w: f32 = 0.0
+    for p in parts { let w = v.measure_text(p, font) + 30.0; if w > col_w { col_w = w } }
+    for m in msgs { let w = v.measure_text(m.2, sans(11.0)) + 30.0; if w > col_w { col_w = w } }
+    col_w = col_w + 20.0
+    let box_h: f32 = 34.0
+    let row_h: f32 = 38.0
+    let gw = col_w * parts.len().to_f32()
+    let gh = box_h * 2.0 + row_h * (msgs.len().to_f32() + 0.5) + 10.0
+    let dark = st.p.dark
+    let fill = if dark { rgb(0x1f2020u32) } else { rgb(0xececffu32) }
+    let stroke = if dark { rgb(0xccccccu32) } else { rgb(0x9370dbu32) }
+    let line_ink = if dark { rgb(0xd3d3d3u32) } else { rgb(0x333333u32) }
+    let text_ink = if dark { rgb(0xccccccu32) } else { rgb(0x333333u32) }
+    let node_text = ts(mut v, font, text_ink)
+    let msg_text = ts(mut v, sans(11.0), text_ink)
+    let box_style = v.style(ui.Style { bg: .Some(fill), radius: 3.0, border_w: 1.0, border: .Some(stroke) })
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(gw), h: ui.Sizing.fixed(gh) }) { mut v =>
+        v.canvas_static("lines", ui.Size { w: gw, h: gh }) { mut c =>
+            for k in 0..parts.len() {
+                let x = col_w * (k.to_f32() + 0.5)
+                c.line(ui.canvas.Pt.new(x, box_h), ui.canvas.Pt.new(x, gh - box_h), ui.canvas.StrokeStyle { width: 1.0, ink: line_ink.with_alpha(0.6), dash_period: 5.0, dash_duty: 0.5 })
+            }
+            for i in 0..msgs.len() {
+                let m = msgs[i]
+                let y = box_h + row_h * (i.to_f32() + 1.0)
+                let x0 = col_w * (m.0.to_f32() + 0.5)
+                let x1 = col_w * (m.1.to_f32() + 0.5)
+                let dir: f32 = if x1 >= x0 { 1.0 } else { -1.0 }
+                c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1 - dir * 7.0, y), ui.canvas.StrokeStyle { width: 1.5, ink: line_ink, dash_period: if m.3 { 5.0 } else { 0.0 }, dash_duty: 0.55 })
+                c.tri_solid(ui.canvas.Pt.new(x1, y), ui.canvas.Pt.new(x1 - dir * 8.0, y - 4.0), ui.canvas.Pt.new(x1 - dir * 8.0, y + 4.0), line_ink, 0u32)
+            }
+        }
+        for k in 0..parts.len() {
+            let bw = v.measure_text(parts[k], font) + 30.0
+            let x = col_w * (k.to_f32() + 0.5) - bw / 2.0
+            v.col("t$k", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("b", ui.Box { w: ui.Sizing.fixed(bw), h: ui.Sizing.fixed(box_h), align: .Center, justify: .Center, style: box_style }) { mut v => v.text("t", parts[k], node_text) }
+            }
+            v.col("f$k", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: gh - box_h, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("b", ui.Box { w: ui.Sizing.fixed(bw), h: ui.Sizing.fixed(box_h), align: .Center, justify: .Center, style: box_style }) { mut v => v.text("t", parts[k], node_text) }
+            }
+        }
+        for i in 0..msgs.len() {
+            let m = msgs[i]
+            let y = box_h + row_h * (i.to_f32() + 1.0)
+            let x0 = col_w * (m.0.to_f32() + 0.5)
+            let x1 = col_w * (m.1.to_f32() + 0.5)
+            let lw = v.measure_text(m.2, sans(11.0))
+            let mx = (x0 + x1) / 2.0 - lw / 2.0
+            v.col("m$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx, top: y - 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("t", m.2, msg_text)
+            }
+        }
+    }
+}
+
+/// Renders a Mermaid diagram cell inside its bordered box.
+pub fn draw_diagram(mut v: ui.View<Msg>, key: str, src: str, width: f32, st: St) {
+    let box_style = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(st.p.border) })
+    let head = std.text.trim(src)
+    v.row(key, ui.Box { w: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(14.0), style: box_style }) { mut v =>
+        if head.starts_with("sequenceDiagram") { draw_sequence(mut v, "d", src, st) } else { draw_graph(mut v, "d", src, width - 30.0, st) }
+    }
+}

@@ -1,0 +1,1596 @@
+/// The native Sheaf window's state and update logic: sidebar navigation, the page list, a
+/// line-based cell editor with PlainTasks keys, menus, modals and the library-wide task list.
+/// The views live in `draw.blood` and `prose.blood`; the palette in `look.blood`.
+namespace sheaf.app
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Pages, Tasks }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Edit, Split, Preview }
+
+@derive(Copy, Eq, Show)
+pub enum Key { Enter, Backspace, Delete, Up, Down, Tab, ShiftTab, NewTask, Done, Cancel, Archive, OpenUrl, Paste, Escape }
+
+/// Drop-down menus; at most one is open.
+@derive(Copy, Eq, Show)
+pub enum Menu { None, Library, PageActions, Export, BookPicker, Sort, CellType, Language, LinkPage, TaskBook, TaskPriority, Theme, CodeTheme }
+
+@derive(Copy, Eq, Show)
+pub enum Modal { None, Settings, Library, Import, Presentation }
+
+/// A draggable pane divider.
+@derive(Copy, Eq, Show)
+pub enum Edge { Sidebar, PageList, Split }
+
+/// The phase of a divider drag.
+@derive(Copy, Eq, Show)
+pub enum DragPhase { Start, Move, End }
+
+/// Where the page list comes from.
+pub enum Nav {
+    View(sheaf.SmartView)
+    Book(str)
+    Tag(str)
+}
+
+/// One cell being edited, one single-line field per source line.
+pub struct CellView {
+    id: str
+    kind: sheaf.CellType
+    lines: Vec<ui.TextField> = []
+    language: str = ""
+}
+
+pub const NO_CELL: u64 = 0xffff_ffff_ffff_ffff
+
+/// An attachment image decoded and uploaded for the preview.
+pub struct Img {
+    id: str
+    image: ui.ImageId = ui.ImageId.none()
+    /// Natural size in points (a browser shows an image at one point per pixel).
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// False for an attachment that is not an image or could not be decoded.
+    ok: bool = false
+}
+
+/// Native work `update` asks the main loop to do (`native.blood`): it needs AppKit, which runs
+/// between UI turns, and its result comes back as a message.
+@derive(Copy)
+pub enum Ask {
+    None
+    /// Choose files to attach to `cell`, inserted at `(line, col)` when `at_caret`.
+    Pick { cell: u64, line: u64, col: u64, at_caret: bool }
+    /// ⌘V in a line: files or an image on the pasteboard are attached, text is pasted.
+    Paste { cell: u64, line: u64, anchor: u64, caret: u64 }
+}
+
+pub struct State {
+    lib_path: str = ""
+    lib_name: str = ""
+    lib_size: u64 = 0
+    attachments: i64 = 0
+    settings: sheaf.Settings = sheaf.Settings {}
+    /// Resolved appearance (the System theme follows macOS).
+    dark: bool = true
+    system_dark: bool = true
+    now: sheaf.tasks.Moment = sheaf.tasks.Moment { year: 2026, month: 1, day: 1 }
+    now_ms: i64 = 0
+    pane: Pane = Pane.Pages
+    nav: Nav = Nav.View(sheaf.SmartView.All)
+    show_panes: bool = true
+    search: ui.TextField = ui.TextField {}
+    sort: sheaf.SortField = sheaf.SortField.Updated
+    ascending: bool = false
+    counts: sheaf.Counts = sheaf.Counts {}
+    books: Vec<sheaf.Book> = []
+    tags: Vec<sheaf.TagInfo> = []
+    pages: Vec<sheaf.PageSummary> = []
+    page: Option<sheaf.PageSummary> = .None
+    title: ui.TextField = ui.TextField {}
+    tag_draft: ui.TextField = ui.TextField {}
+    cells: Vec<CellView> = []
+    /// The cell the sticky toolbar acts on.
+    active: u64 = 0
+    /// The line being edited (shown as a text field); `NO_CELL` when none.
+    edit_cell: u64 = NO_CELL
+    edit_line: u64 = 0
+    mode: Mode = Mode.Split
+    menu: Menu = Menu.None
+    modal: Modal = Modal.None
+    /// Markdown cells showing their inline preview, by cell id.
+    md_preview: Vec<str> = []
+    todo_help: bool = false
+    /// Collapsed project lines in To Do previews, as `cell-id:line`.
+    collapsed: Vec<str> = []
+    /// Tags that filter To Do lines in the preview (all must match).
+    tag_filter: Vec<str> = []
+    quick_add: Vec<ui.TextField> = []
+    // Library tasks view.
+    tasks: Vec<sheaf.TaskItem> = []
+    /// 0 open, 1 done, 2 cancelled, 3 all.
+    task_status: u64 = 0
+    task_today: bool = false
+    task_overdue: bool = false
+    task_book: Option<str> = .None
+    task_priority: Option<sheaf.tasks.Priority> = .None
+    task_archive: bool = false
+    task_tag: Option<str> = .None
+    task_search: ui.TextField = ui.TextField {}
+    task_tags: Vec<sheaf.tasks.TagCount> = []
+    // Sidebar.
+    new_book_open: bool = false
+    new_book: ui.TextField = ui.TextField {}
+    renaming: Option<str> = .None
+    rename: ui.TextField = ui.TextField {}
+    // Modals.
+    lib_name_field: ui.TextField = ui.TextField {}
+    library_tab: u64 = 0
+    new_lib_name: ui.TextField = ui.TextField {}
+    library_path: ui.TextField = ui.TextField {}
+    import_path: ui.TextField = ui.TextField {}
+    slide: u64 = 0
+    /// Presentation shows one cell at a time.
+    present_slides: bool = false
+    /// Local time zone offset in seconds, for dates drawn in the views.
+    tz_off: i64 = 0
+    /// Toast text, cleared after a moment.
+    status: str = ""
+    toast_seq: u64 = 0
+    /// Set by a message that asks to open another library; `handle` performs the switch.
+    switch_to: Option<str> = .None
+    /// Native work for the main loop.
+    ask: Ask = Ask.None
+    /// Attachment images decoded for the preview, by attachment id.
+    images: Vec<Img> = []
+    /// The divider being dragged, and its width (or split percent) when the drag began.
+    drag: Option<Edge> = .None
+    drag_from: f32 = 0.0
+    drag_moved: bool = false
+    /// When a divider was last pressed without moving, for double-click resets.
+    edge_tap: Option<Edge> = .None
+    edge_tap_ms: i64 = 0
+}
+
+pub enum Msg {
+    Go(Nav)
+    ShowTasks
+    TogglePanes
+    Search(ui.FieldChange)
+    FocusSearch
+    SetSort { field: sheaf.SortField, ascending: bool }
+    Open(str)
+    OpenLink(str)
+    NewPage
+    Title(ui.FieldChange)
+    TagDraft(ui.FieldChange)
+    CommitTag
+    RemoveTag(str)
+    Line { cell: u64, line: u64, change: ui.FieldChange }
+    LineKey { cell: u64, line: u64, key: Key }
+    LineClick { cell: u64, line: u64, x: f32, y: f32, cw: f32, lh: f32, cols: u64 }
+    Activate(u64)
+    SetLanguage(str)
+    AddCell { at: u64, kind: sheaf.CellType }
+    SetKind(sheaf.CellType)
+    MoveCell { cell: u64, up: bool }
+    DuplicateCell(u64)
+    DeleteCell(u64)
+    CopyCell(u64)
+    ExpandDates
+    ArchiveCell
+    ToggleHelp
+    ToggleMdPreview(str)
+    InsertLink(str)
+    Template(u64)
+    Favorite
+    MoveToBook(str)
+    Trash
+    Restore
+    DeleteForever
+    Duplicate
+    EmptyTrash
+    FilterTag(str)
+    ToggleProject(str)
+    QuickAdd { cell: u64, change: ui.FieldChange }
+    CommitQuickAdd(u64)
+    SetMode(Mode)
+    ExportMd
+    ExportHtml
+    ExportBook(str)
+    CopyLink
+    ToggleTask { cell: str, line: u64, cancel: bool }
+    PreviewToggle { cell: u64, line: u64, cancel: bool }
+    TaskStatus(u64)
+    TaskToday
+    TaskOverdue
+    TaskBook(Option<str>)
+    TaskPriority(Option<sheaf.tasks.Priority>)
+    TaskArchive
+    TaskTag(str)
+    TaskSearch(ui.FieldChange)
+    OpenMenu(Menu)
+    CloseMenu
+    OpenModal(Modal)
+    CloseModal
+    Escape
+    NewBookToggle
+    NewBookName(ui.FieldChange)
+    CreateBook
+    StartRename(str)
+    RenameField(ui.FieldChange)
+    CommitRename
+    DeleteBook(str)
+    LibNameField(ui.FieldChange)
+    SaveLibName
+    LibraryTab(u64)
+    NewLibName(ui.FieldChange)
+    LibraryPath(ui.FieldChange)
+    SubmitLibrary
+    OpenRecent(str)
+    ImportPath(ui.FieldChange)
+    Import
+    SetTheme(sheaf.Theme)
+    SetCodeTheme(str)
+    FontSize { code: bool, value: i64 }
+    AutoTimestamp
+    Slide(i64)
+    PresentSlides(bool)
+    Notice(str)
+    Quit
+    ClearToast(u64)
+    /// The Attach button: choose files for the active cell.
+    Attach
+    /// Files chosen or pasted for `cell`: stored in the library and linked from the cell.
+    Attached { cell: u64, line: u64, col: u64, at_caret: bool, files: Vec<sheaf.NewFile> }
+    /// ⌘V found no files on the pasteboard: paste its text over the selection.
+    PasteText { cell: u64, line: u64, anchor: u64, caret: u64 }
+    /// A divider drag: `dx` points since the press, in a window `win_w` wide whose editor body
+    /// (the split's container) is `body_w` wide.
+    Resize { edge: Edge, phase: DragPhase, dx: f32, win_w: f32, body_w: f32 }
+    /// Arrow keys on a focused divider.
+    ResizeBy { edge: Edge, dx: f32, win_w: f32, body_w: f32 }
+    /// Double-click or Home on a divider.
+    ResetPane(Edge)
+}
+
+// ---------------------------------------------------------------- helpers
+
+pub fn mk(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    f
+}
+
+pub fn is_rich(k: sheaf.CellType) -> bool { k == sheaf.CellType.Text }
+
+/// The editable text of a cell: rich-text cells are edited as plain lines.
+pub fn editable_text(c: sheaf.Cell) -> str {
+    if is_rich(c.kind) { sheaf.html_to_text(c.content) } else { c.content.clone() }
+}
+
+pub fn cell_view(c: sheaf.Cell) -> CellView {
+    let cv = CellView { id: c.id.clone(), kind: c.kind, language: c.language.clone() }
+    for l in sheaf.tasks.split_lines(editable_text(c)) { cv.lines.push(mk(l)) }
+    if cv.lines.is_empty() { cv.lines.push(mk("")) }
+    cv
+}
+
+pub fn cell_text(cv: CellView) -> str {
+    let parts: Vec<str> = []
+    for f in cv.lines { parts.push(f.value.clone()) }
+    sheaf.tasks.join_lines(parts)
+}
+
+/// Byte offset in the joined cell text of `(line, col)`.
+pub fn offset_of(cv: CellView, line: u64, col: u64) -> u64 {
+    let off: u64 = 0
+    for k in 0..line { off += cv.lines[k].value.len() + 1 }
+    off + col
+}
+
+/// `(line, col)` of a byte offset in `content`.
+pub fn pos_of(content: str, off: u64) -> (u64, u64) {
+    let line: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let end = if off > content.len() { content.len() } else { off }
+    while i < end {
+        if content.byte(i) == '\n' { line += 1; start = i + 1 }
+        i += 1
+    }
+    (line, end - start)
+}
+
+/// Replaces the cell's lines with `content`, reusing fields whose text is unchanged.
+pub fn set_cell_text(mut cv: CellView, content: str) {
+    let parts = sheaf.tasks.split_lines(content)
+    if parts.is_empty() { parts.push("") }
+    for k in 0..parts.len() {
+        if k < cv.lines.len() {
+            if cv.lines[k].value != parts[k] { cv.lines[k].set(parts[k]) }
+        } else {
+            cv.lines.push(mk(parts[k]))
+        }
+    }
+    cv.lines.truncate(parts.len())
+}
+
+/// The id of the editor pane's scroll container; it follows the keys `draw` uses.
+pub fn editor_id() -> ui.Id { ui.key("root").child("app").child("ws").child("body").child("ed").child("scroll") }
+
+/// The id of a line field.
+pub fn line_id(cell: u64, line: u64) -> ui.Id {
+    editor_id().child("mid").child("cells").child("w$cell").child("c$cell").child("body").child("lines").child("r$line").child("l$line")
+}
+
+pub fn search_id() -> ui.Id { ui.key("root").child("app").child("list").child("head").child("search").child("f") }
+pub fn title_id() -> ui.Id { ui.key("root").child("app").child("ws").child("body").child("ed").child("head").child("blk").child("title") }
+
+priv fn clamp(v: u64, hi: u64) -> u64 { if v > hi { hi } else { v } }
+
+priv fn place(mut s: State, cell: u64, off: u64, mut cmds: ui.Cmds<Msg>) {
+    let content = cell_text(s.cells[cell])
+    let (line, col) = pos_of(content, off)
+    focus_line(mut s, cell, line, col, mut cmds)
+}
+
+/// Starts editing `(cell, line)` with the caret at byte `col` (clamped).
+pub fn focus_line(mut s: State, cell: u64, line: u64, col: u64, mut cmds: ui.Cmds<Msg>) {
+    if cell >= s.cells.len() { return }
+    let l = clamp(line, s.cells[cell].lines.len() - 1)
+    let c = clamp(col, s.cells[cell].lines[l].value.len())
+    let snapped = snap_char(s.cells[cell].lines[l].value, c)
+    s.cells[cell].lines[l].select(snapped, snapped)
+    s.edit_cell = cell
+    s.edit_line = l
+    s.active = cell
+    cmds.focus(line_id(cell, l))
+}
+
+/// Moves `at` back to the start of the UTF-8 scalar it falls in.
+pub fn snap_char(text: str, at: u64) -> u64 {
+    let i = if at > text.len() { text.len() } else { at }
+    while i > 0 && i < text.len() && (text.byte(i) & 0xC0u8) == 0x80u8 { i -= 1 }
+    i
+}
+
+priv fn page_id(s: State) -> str {
+    if s.page is .Some(p) { p.id.clone() } else { "" }
+}
+
+pub fn parse_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(raw, ",") {
+        let t = std.text.trim(part)
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Byte offsets where each visual row of `s` starts when wrapped at `cols` characters,
+/// breaking after the last space that fits (as CodeMirror's line wrapping does).
+pub fn wrap_cols(s: str, cols: u64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        starts.push(i)
+        i += 1
+        while i < s.len() && (s.byte(i) & 0xC0u8) == 0x80u8 { i += 1 }
+    }
+    let rows: Vec<u64> = [0]
+    let n = starts.len()
+    let width = if cols == 0 { 1 } else { cols }
+    let ci: u64 = 0
+    while n - ci > width {
+        let end = ci + width
+        let k = end
+        while k > ci && s.byte(starts[k - 1]) != ' ' { k -= 1 }
+        if k == ci { k = end }
+        rows.push(starts[k])
+        ci = k
+    }
+    rows
+}
+
+/// The byte offset in `s` under a click at `(x, y)` in a line wrapped at `cols` characters
+/// `cw` points wide and `lh` points tall.
+pub fn click_offset(s: str, x: f32, y: f32, cw: f32, lh: f32, cols: u64) -> u64 {
+    let rows = wrap_cols(s, cols)
+    let r = if lh <= 0.0 || y <= 0.0 { 0u64 } else { (y / lh).to_u64() }
+    let row = clamp(r, rows.len() - 1)
+    let start = rows[row]
+    let end = if row + 1 < rows.len() { rows[row + 1] } else { s.len() }
+    let want = if cw <= 0.0 || x <= 0.0 { 0u64 } else { (x / cw + 0.5).to_u64() }
+    let i = start
+    let k: u64 = 0
+    while i < end && k < want {
+        i += 1
+        while i < end && (s.byte(i) & 0xC0u8) == 0x80u8 { i += 1 }
+        k += 1
+    }
+    // A click past a wrapped row's trailing space lands before it, on the same row.
+    if row + 1 < rows.len() && i == end && i > start && s.byte(i - 1) == ' ' { i - 1 } else { i }
+}
+
+priv fn persist_settings(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    try { sheaf.save_settings(s.settings)? } catch { std.sys.IoError { .. } => s.status = "Could not save settings to ${sheaf.config_path()}" }
+}
+
+priv fn downloads_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = sheaf.home_dir()
+    let dl = std.path.join(home, "Downloads")
+    if (std.sys.Fs.exists(dl) ?? false) { dl } else { home }
+}
+
+priv fn write_export(name: str, content: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(downloads_dir(), name)
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?; true } catch { std.sys.IoError { .. } => false }
+    if ok { "Exported to ~/Downloads/$name" } else { "Could not write $path" }
+}
+
+/// Replaces the selection `anchor..caret` of a line with `text`, which may span lines.
+pub fn insert_text(mut s: State, cell: u64, line: u64, anchor: u64, caret: u64, text: str, mut cmds: ui.Cmds<Msg>) {
+    let cur = s.cells[cell].lines[line].value.clone()
+    let lo = clamp(if anchor < caret { anchor } else { caret }, cur.len())
+    let hi = clamp(if anchor < caret { caret } else { anchor }, cur.len())
+    let ins = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+    let head = offset_of(s.cells[cell], line, 0)
+    let content = cell_text(s.cells[cell])
+    let next = "${content[0..head + lo]}$ins${content[head + hi..content.len()]}"
+    set_cell_text(mut s.cells[cell], next)
+    place(mut s, cell, head + lo + ins.len(), mut cmds)
+}
+
+/// The system clipboard's text (macOS `pbpaste`).
+priv fn clipboard_text() -> Option<str> needs { std.sys.Process } {
+    let out = try { std.sys.Process.run(std.sys.command("pbpaste"))? } catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let t = out.stdout.clone()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Puts `text` on the system clipboard (macOS `pbcopy`, via a scratch file).
+priv fn copy_text(text: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let tmp = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "sheaf-clip.txt")
+    let ok = try { std.sys.Fs.write_atomic(tmp, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return false }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "pbcopy < \"$1\"")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, tmp)
+    let done = try { let _ = std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    done
+}
+
+/// Whether macOS is in Dark Mode (`defaults read -g AppleInterfaceStyle`).
+pub fn macos_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    out.stdout.contains("Dark")
+}
+
+priv fn resolve_theme(mut s: State) {
+    s.dark = match s.settings.theme {
+        .Dark => true
+        .Light => false
+        .System => s.system_dark
+    }
+}
+
+priv fn toast(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.status = text.clone()
+    s.toast_seq += 1
+    cmds.after(std.time.millis(2600), Msg.ClearToast(s.toast_seq))
+}
+
+// ---------------------------------------------------------------- loading
+
+/// Fills a fresh state from an open library and records it in the saved settings.
+pub fn boot(lib: sheaf.Library, mut s: State, settings: sheaf.Settings, system_dark: bool)
+    needs { sheaf.Sql, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    s.system_dark = system_dark
+    load(lib, mut s, settings)
+    s.settings.remember(lib.path, s.lib_name, sheaf.now_ms())
+    persist_settings(mut s)
+}
+
+/// Fills a fresh state from an open library, opening the first listed page.
+pub fn load(lib: sheaf.Library, mut s: State, settings: sheaf.Settings)
+    needs { sheaf.Sql, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    s.settings = settings.clone()
+    resolve_theme(mut s)
+    s.lib_path = lib.path.clone()
+    s.now = sheaf.tasks.now()
+    s.now_ms = sheaf.now_ms()
+    s.tz_off = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    load_info(lib, mut s)
+    s.library_path.set(lib.path)
+    try { refresh(lib, mut s)? } catch { sheaf.SqlError { message, .. } => s.status = message }
+    if s.pages.len() > 0 && s.page is .None {
+        let first = s.pages[0].id.clone()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        try { open_page(lib, mut s, first, mut cmds)? } catch { sheaf.SqlError { message, .. } => s.status = message }
+        s.edit_cell = NO_CELL
+    }
+}
+
+priv fn load_info(lib: sheaf.Library, mut s: State) needs { sheaf.Sql, std.sys.Fs } {
+    let info = try { lib.info()? } catch { sheaf.SqlError { .. } => sheaf.LibraryInfo { path: lib.path.clone(), name: "Sheaf" } }
+    s.lib_name = info.name.clone()
+    s.lib_size = info.size_bytes
+    s.attachments = info.attachment_count
+    s.lib_name_field.set(info.name)
+}
+
+priv fn filter_of(s: State) -> sheaf.PageFilter {
+    let f = sheaf.PageFilter { search: s.search.value.clone(), sort: .Some(s.sort), ascending: s.ascending }
+    match s.nav {
+        .View(v) => { f.view = .Some(v) }
+        .Book(id) => { f.book_id = .Some(id.clone()) }
+        .Tag(t) => { f.tag = .Some(t.clone()) }
+    }
+    f
+}
+
+pub fn refresh(lib: sheaf.Library, mut s: State) needs { sheaf.Sql, std.sys.Clock } fails { sheaf.SqlError } {
+    s.now = sheaf.tasks.now()
+    s.now_ms = sheaf.now_ms()
+    s.counts = lib.counts(s.now)?
+    s.books = lib.books()?
+    s.tags = lib.tags()?
+    s.pages = lib.list_pages(filter_of(s))?
+    if s.pane == Pane.Tasks { load_tasks(lib, mut s)? }
+}
+
+pub fn load_tasks(lib: sheaf.Library, mut s: State) needs { sheaf.Sql } fails { sheaf.SqlError } {
+    let status: Option<sheaf.tasks.Status> = match s.task_status {
+        0 => .Some(.Pending)
+        1 => .Some(.Done)
+        2 => .Some(.Cancelled)
+        _ => .None
+    }
+    let all = lib.tasks(sheaf.TaskFilter {
+        status, book_id: s.task_book.clone(), priority: s.task_priority, only_overdue: s.task_overdue
+        only_today: s.task_today, include_archive: s.task_archive, search: s.task_search.value.clone()
+    }, s.now)?
+    // Tag chips count the shown tasks before the tag filter narrows them.
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for t in all {
+        for tg in t.tags {
+            let hit = false
+            for k in 0..names.len() { if names[k] == tg.name { counts[k] += 1; hit = true } }
+            if !hit { names.push(tg.name.clone()); counts.push(1) }
+        }
+    }
+    let tags: Vec<sheaf.tasks.TagCount> = []
+    // Most used first; ties keep the order the tags were first seen.
+    let used: Vec<bool> = Vec.filled(names.len(), false)
+    for _ in 0..names.len() {
+        let best: u64 = names.len()
+        for k in 0..names.len() { if !used[k] && (best == names.len() || counts[k] > counts[best]) { best = k } }
+        used[best] = true
+        tags.push(sheaf.tasks.TagCount { name: names[best].clone(), count: counts[best] })
+    }
+    s.task_tags = tags
+    let shown: Vec<sheaf.TaskItem> = []
+    for t in all {
+        if s.task_tag is .Some(want) {
+            let hit = false
+            for tg in t.tags { if tg.name == want { hit = true } }
+            if !hit { continue }
+        }
+        shown.push(t.clone())
+    }
+    s.tasks = shown
+}
+
+pub fn open_page(lib: sheaf.Library, mut s: State, id: str, mut cmds: ui.Cmds<Msg>)
+    needs { sheaf.Sql, std.sys.Clock, std.sys.Random } fails { sheaf.SqlError } {
+    commit_tag_draft(lib, mut s)?
+    let .Some(p) = lib.page(id, true)? else {
+        s.status = "That page no longer exists."
+        return
+    }
+    s.title.set(p.summary.title)
+    s.tag_draft.set("")
+    s.cells = []
+    s.quick_add = []
+    for c in p.cells {
+        s.cells.push(cell_view(c))
+        s.quick_add.push(ui.TextField {})
+    }
+    s.page = .Some(p.summary)
+    s.pane = Pane.Pages
+    s.active = 0
+    s.edit_cell = NO_CELL
+    s.tag_filter = []
+    s.menu = Menu.None
+    let _ = cmds
+}
+
+priv fn reload_page(lib: sheaf.Library, mut s: State) needs { sheaf.Sql, std.sys.Clock } fails { sheaf.SqlError } {
+    let pid = page_id(s)
+    if pid.is_empty() { return }
+    let .Some(p) = lib.page(pid, false)? else { s.page = .None; s.cells = []; return }
+    s.cells = []
+    s.quick_add = []
+    for c in p.cells {
+        s.cells.push(cell_view(c))
+        s.quick_add.push(ui.TextField {})
+    }
+    s.page = .Some(p.summary)
+    if s.active >= s.cells.len() { s.active = if s.cells.is_empty() { 0 } else { s.cells.len() - 1 } }
+    if s.edit_cell != NO_CELL && s.edit_cell >= s.cells.len() { s.edit_cell = NO_CELL }
+}
+
+priv fn save_cell(lib: sheaf.Library, mut s: State, cell: u64) needs { sheaf.Sql, std.sys.Clock } fails { sheaf.SqlError } {
+    let cv = s.cells[cell]
+    let text = cell_text(cv)
+    let content = if is_rich(cv.kind) { sheaf.text_to_html(text) } else { text }
+    let _ = lib.update_cell(cv.id, sheaf.CellPatch { content: .Some(content) })?
+    sync_summary(mut s)
+}
+
+/// Keeps the open page's list entry current after an edit (cell badges and order stay as listed).
+priv fn sync_summary(mut s: State) {
+    let pid = page_id(s)
+    for k in 0..s.pages.len() {
+        if s.pages[k].id == pid { s.pages[k].updated_at = s.now_ms }
+    }
+}
+
+priv fn set_tags(lib: sheaf.Library, mut s: State, next: Vec<str>) needs { sheaf.Sql, std.sys.Clock, std.sys.Random } fails { sheaf.SqlError } {
+    let .Some(p) = s.page else { return }
+    let pid = p.id.clone()
+    let saved = lib.set_page_tags(pid, next, true)?
+    if s.page is .Some(cur) {
+        let updated = cur.clone()
+        updated.tags = saved.clone()
+        s.page = .Some(updated)
+    }
+    for k in 0..s.pages.len() { if s.pages[k].id == pid { s.pages[k].tags = saved.clone() } }
+    s.tags = lib.tags()?
+}
+
+/// Adds the tags typed in the "+ Add tag..." field.
+priv fn commit_tag_draft(lib: sheaf.Library, mut s: State) needs { sheaf.Sql, std.sys.Clock, std.sys.Random } fails { sheaf.SqlError } {
+    let .Some(p) = s.page else { return }
+    let add = parse_tags(std.text.replace(s.tag_draft.value, "#", ""))
+    if add.is_empty() { return }
+    let next = p.tags.clone()
+    for t in add {
+        let dup = false
+        for x in next { if std.text.lower(x) == std.text.lower(t) { dup = true } }
+        if !dup { next.push(t.clone()) }
+    }
+    s.tag_draft.set("")
+    set_tags(lib, mut s, next)?
+}
+
+// ---------------------------------------------------------------- update
+
+/// The window's message handler: runs `update`, then opens another library when asked.
+pub fn handle(mut lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { sheaf.Sql, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    update(lib, mut s, move msg, mut cmds)
+    let .Some(target) = s.switch_to else { return }
+    let path = target.clone()
+    s.switch_to = .None
+    let name: Option<str> = if s.library_tab == 0 && !std.text.trim(s.new_lib_name.value).is_empty() { .Some(std.text.trim(s.new_lib_name.value)) } else { .None }
+    let next = try { sheaf.Library.open(path, name, true)? } catch {
+        sheaf.SqlError { message, .. } => {
+            toast(mut s, "Could not open $path: $message", mut cmds)
+            return
+        }
+    }
+    try { commit_tag_draft(lib, mut s)? } catch { sheaf.SqlError { message, .. } => s.status = "Tags not saved: $message" }
+    lib.close()
+    lib = next
+    let fresh = State {}
+    fresh.mode = s.mode
+    fresh.show_panes = s.show_panes
+    // Uploaded images stay valid (attachment ids are unique); the main loop frees unused ones.
+    fresh.images = s.images.clone()
+    boot(lib, mut fresh, s.settings, s.system_dark)
+    s = fresh
+    toast(mut s, "Opened ${s.lib_name}", mut cmds)
+}
+
+pub fn update(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { sheaf.Sql, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    s.now = sheaf.tasks.now()
+    s.now_ms = sheaf.now_ms()
+    let before = s.status.clone()
+    try { step(lib, mut s, move msg, mut cmds)? } catch {
+        sheaf.SqlError { code, message } => { s.status = "Database error $code: $message" }
+    }
+    if !s.status.is_empty() && s.status != before {
+        s.toast_seq += 1
+        cmds.after(std.time.millis(2600), Msg.ClearToast(s.toast_seq))
+    }
+}
+
+priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { sheaf.Sql, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } fails { sheaf.SqlError } {
+    match move msg {
+        .Go(nav) => {
+            commit_tag_draft(lib, mut s)?
+            s.nav = move nav
+            s.pane = Pane.Pages
+            s.menu = Menu.None
+            refresh(lib, mut s)?
+        }
+        .ShowTasks => {
+            commit_tag_draft(lib, mut s)?
+            s.pane = Pane.Tasks
+            s.menu = Menu.None
+            load_tasks(lib, mut s)?
+        }
+        .TogglePanes => { s.show_panes = !s.show_panes }
+        .Search(change) => {
+            let _ = s.search.apply_change(change)
+            s.pages = lib.list_pages(filter_of(s))?
+        }
+        .FocusSearch => {
+            s.show_panes = true
+            if s.pane != Pane.Pages { s.pane = Pane.Pages; refresh(lib, mut s)? }
+            s.search.select_all()
+            cmds.focus(search_id())
+        }
+        .SetSort { field, ascending } => {
+            s.sort = field
+            s.ascending = ascending
+            s.menu = Menu.None
+            s.pages = lib.list_pages(filter_of(s))?
+        }
+        .Open(id) => { open_page(lib, mut s, id, mut cmds)? }
+        .OpenLink(target) => { open_link(lib, mut s, target, mut cmds)? }
+        .NewPage => {
+            commit_tag_draft(lib, mut s)?
+            s.search.set("")
+            let book: Option<str> = if s.nav is .Book(id) { .Some(id.clone()) } else { .None }
+            let fav = if s.nav is .View(v) { v == sheaf.SmartView.Favorites } else { false }
+            let tags: Vec<str> = if s.nav is .Tag(t) { [t.clone()] } else { [] }
+            let p = lib.create_page(sheaf.NewPage { book_id: book, is_favorite: fav, tags, cells: [sheaf.NewCell { kind: .Markdown }] })?
+            if s.nav is .View(v) { if v == sheaf.SmartView.Trash || v == sheaf.SmartView.Tasks { s.nav = Nav.View(.All) } }
+            s.pane = Pane.Pages
+            refresh(lib, mut s)?
+            open_page(lib, mut s, p.summary.id, mut cmds)?
+            if s.mode == Mode.Preview { s.mode = Mode.Split }
+            s.title.select_all()
+            cmds.focus(title_id())
+        }
+        .Title(change) => {
+            let _ = s.title.apply_change(change)
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            let t = s.title.value.clone()
+            let _ = lib.update_page(pid, sheaf.PagePatch { title: .Some(t) })?
+            for k in 0..s.pages.len() { if s.pages[k].id == pid { s.pages[k].title = s.title.value.clone() } }
+            if s.page is .Some(p) {
+                let cur = p.clone()
+                cur.title = s.title.value.clone()
+                s.page = .Some(cur)
+            }
+        }
+        .TagDraft(change) => {
+            let _ = s.tag_draft.apply_change(change)
+            if s.tag_draft.value.contains(",") { commit_tag_draft(lib, mut s)? }
+        }
+        .CommitTag => { commit_tag_draft(lib, mut s)? }
+        .RemoveTag(tag) => {
+            let .Some(p) = s.page else { return }
+            let next: Vec<str> = []
+            for t in p.tags { if t != tag { next.push(t.clone()) } }
+            set_tags(lib, mut s, next)?
+        }
+        .Line { cell, line, change } => {
+            if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
+            if change.text.contains("\n") || change.text.contains("\r") {
+                let sel = change.selection
+                insert_text(mut s, cell, line, sel.anchor, sel.caret, change.text, mut cmds)
+            } else {
+                let _ = s.cells[cell].lines[line].apply_change(change)
+            }
+            s.edit_cell = cell
+            s.edit_line = line
+            s.active = cell
+            save_cell(lib, mut s, cell)?
+        }
+        .LineKey { cell, line, key } => {
+            if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
+            line_key(lib, mut s, cell, line, key, mut cmds)?
+        }
+        .LineClick { cell, line, x, y, cw, lh, cols } => {
+            if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
+            let off = click_offset(s.cells[cell].lines[line].value, x, y, cw, lh, cols)
+            s.menu = Menu.None
+            focus_line(mut s, cell, line, off, mut cmds)
+        }
+        .Activate(cell) => {
+            if cell < s.cells.len() { s.active = cell }
+        }
+        .SetLanguage(lang) => {
+            s.menu = Menu.None
+            let ci = s.active
+            if ci >= s.cells.len() { return }
+            s.cells[ci].language = lang.clone()
+            let _ = lib.update_cell(s.cells[ci].id, sheaf.CellPatch { language: .Some(lang) })?
+        }
+        .AddCell { at, kind } => {
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            let content = if kind == sheaf.CellType.Todo { "${sheaf.tasks.PENDING} " } else { "" }
+            let lang: Option<str> = if kind == sheaf.CellType.Code || kind == sheaf.CellType.Diagram { .Some(kind.default_language()) } else { .None }
+            let _ = lib.create_cell(pid, sheaf.NewCell { kind, content, language: lang }, .Some(at))?
+            reload_page(lib, mut s)?
+            let ix = clamp(at, s.cells.len() - 1)
+            s.active = ix
+            if s.mode != Mode.Preview && s.cells.len() > 0 { focus_line(mut s, ix, 0, 999, mut cmds) }
+            refresh(lib, mut s)?
+        }
+        .SetKind(next) => {
+            s.menu = Menu.None
+            let cell = s.active
+            if cell >= s.cells.len() { return }
+            let text = cell_text(s.cells[cell])
+            let content = if is_rich(next) { sheaf.text_to_html(text) } else { text }
+            let lang = if next == sheaf.CellType.Code || next == sheaf.CellType.Diagram { next.default_language() } else { "" }
+            let _ = lib.update_cell(s.cells[cell].id, sheaf.CellPatch { kind: .Some(next), content: .Some(content), language: .Some(lang) })?
+            reload_page(lib, mut s)?
+            s.pages = lib.list_pages(filter_of(s))?
+        }
+        .MoveCell { cell, up } => {
+            if cell >= s.cells.len() { return }
+            if (up && cell == 0) || (!up && cell + 1 >= s.cells.len()) { return }
+            let other = if up { cell - 1 } else { cell + 1 }
+            let ids: Vec<str> = []
+            for k in 0..s.cells.len() {
+                let pick = if k == cell { other } else if k == other { cell } else { k }
+                ids.push(s.cells[pick].id.clone())
+            }
+            let _ = lib.reorder_cells(page_id(s), ids)?
+            reload_page(lib, mut s)?
+            s.active = other
+            s.edit_cell = NO_CELL
+        }
+        .DuplicateCell(cell) => {
+            if cell >= s.cells.len() { return }
+            let pid = page_id(s)
+            let .Some(c) = lib.cell(s.cells[cell].id)? else { return }
+            let _ = lib.create_cell(pid, sheaf.NewCell { kind: c.kind, content: c.content, language: .Some(c.language) }, .Some(cell + 1))?
+            reload_page(lib, mut s)?
+            s.active = cell + 1
+            s.edit_cell = NO_CELL
+        }
+        .DeleteCell(cell) => {
+            if cell >= s.cells.len() { return }
+            let _ = lib.delete_cell(s.cells[cell].id)?
+            s.edit_cell = NO_CELL
+            reload_page(lib, mut s)?
+            refresh(lib, mut s)?
+        }
+        .CopyCell(cell) => {
+            if cell >= s.cells.len() { return }
+            s.status = if copy_text(cell_text(s.cells[cell])) { "Copied to clipboard" } else { "Could not copy" }
+        }
+        .ExpandDates => {
+            let ci = s.active
+            if ci >= s.cells.len() { return }
+            let cur = cell_text(s.cells[ci])
+            let next = sheaf.tasks.expand_dates(cur, s.now)
+            if next != cur {
+                set_cell_text(mut s.cells[ci], next)
+                save_cell(lib, mut s, ci)?
+                s.status = "Expanded relative dates"
+            }
+        }
+        .ArchiveCell => {
+            let ci = s.active
+            if ci >= s.cells.len() { return }
+            let (next, moved) = sheaf.tasks.archive(cell_text(s.cells[ci]), s.now)
+            if moved == 0 { s.status = "No completed or cancelled tasks to archive"; return }
+            set_cell_text(mut s.cells[ci], next)
+            save_cell(lib, mut s, ci)?
+            s.status = if moved == 1 { "Archived 1 task to Archive:" } else { "Archived $moved tasks to Archive:" }
+        }
+        .ToggleHelp => { s.todo_help = !s.todo_help }
+        .ToggleMdPreview(id) => {
+            let next: Vec<str> = []
+            let had = false
+            for x in s.md_preview { if x == id { had = true } else { next.push(x.clone()) } }
+            if !had { next.push(id.clone()) }
+            s.md_preview = next
+        }
+        .InsertLink(title) => {
+            s.menu = Menu.None
+            let ci = s.active
+            if ci >= s.cells.len() { return }
+            let link = "[[$title]]"
+            if s.edit_cell == ci {
+                let li = s.edit_line
+                let sel = s.cells[ci].lines[li].selection
+                insert_text(mut s, ci, li, sel.anchor, sel.caret, link, mut cmds)
+            } else {
+                let content = cell_text(s.cells[ci])
+                let sep = if content.is_empty() || content.ends_with("\n") || content.ends_with(" ") { "" } else { " " }
+                set_cell_text(mut s.cells[ci], "$content$sep$link")
+            }
+            save_cell(lib, mut s, ci)?
+        }
+        .Template(k) => {
+            let ci = s.active
+            if ci >= s.cells.len() || k >= DIAGRAM_TEMPLATES.len() { return }
+            set_cell_text(mut s.cells[ci], DIAGRAM_TEMPLATES[k].1)
+            s.edit_cell = NO_CELL
+            save_cell(lib, mut s, ci)?
+        }
+        .Favorite => {
+            let .Some(p) = s.page else { return }
+            let _ = lib.update_page(p.id, sheaf.PagePatch { is_favorite: .Some(!p.is_favorite) })?
+            reload_page(lib, mut s)?
+            refresh(lib, mut s)?
+        }
+        .MoveToBook(id) => {
+            s.menu = Menu.None
+            let .Some(p) = s.page else { return }
+            let _ = lib.update_page(p.id, sheaf.PagePatch { book_id: .Some(id) })?
+            reload_page(lib, mut s)?
+            refresh(lib, mut s)?
+        }
+        .Trash => {
+            s.menu = Menu.None
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            let _ = lib.trash_page(pid)?
+            s.page = .None
+            s.cells = []
+            refresh(lib, mut s)?
+            s.status = "Moved to Trash"
+        }
+        .Restore => {
+            s.menu = Menu.None
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            let _ = lib.restore_page(pid)?
+            reload_page(lib, mut s)?
+            refresh(lib, mut s)?
+            s.status = "Restored page"
+        }
+        .DeleteForever => {
+            s.menu = Menu.None
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            let _ = lib.delete_page(pid)?
+            s.page = .None
+            s.cells = []
+            refresh(lib, mut s)?
+            s.status = "Deleted permanently"
+        }
+        .Duplicate => {
+            s.menu = Menu.None
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            if lib.duplicate_page(pid)? is .Some(copy) {
+                refresh(lib, mut s)?
+                open_page(lib, mut s, copy.summary.id, mut cmds)?
+                s.status = "Duplicated page"
+            }
+        }
+        .EmptyTrash => {
+            let n = lib.empty_trash()?
+            if s.page is .Some(p) { if p.is_trashed { s.page = .None; s.cells = [] } }
+            refresh(lib, mut s)?
+            s.status = if n == 1 { "Emptied Trash (1 page)" } else { "Emptied Trash ($n pages)" }
+        }
+        .FilterTag(tag) => {
+            if tag.is_empty() { s.tag_filter = []; return }
+            let next: Vec<str> = []
+            let had = false
+            for t in s.tag_filter { if t == tag { had = true } else { next.push(t.clone()) } }
+            if !had { next.push(tag.clone()) }
+            s.tag_filter = next
+        }
+        .ToggleProject(key) => {
+            let next: Vec<str> = []
+            let had = false
+            for x in s.collapsed { if x == key { had = true } else { next.push(x.clone()) } }
+            if !had { next.push(key.clone()) }
+            s.collapsed = next
+        }
+        .QuickAdd { cell, change } => {
+            if cell < s.quick_add.len() { let _ = s.quick_add[cell].apply_change(change) }
+        }
+        .CommitQuickAdd(cell) => {
+            if cell >= s.cells.len() || cell >= s.quick_add.len() { return }
+            let raw = std.text.trim(s.quick_add[cell].value)
+            if raw.is_empty() { return }
+            let task = sheaf.tasks.expand_dates("  ${sheaf.tasks.PENDING} $raw", s.now)
+            let content = cell_text(s.cells[cell])
+            let next = if std.text.trim(content).is_empty() { task } else if content.ends_with("\n") { "$content$task" } else { "$content\n$task" }
+            set_cell_text(mut s.cells[cell], next)
+            s.quick_add[cell].set("")
+            save_cell(lib, mut s, cell)?
+            s.counts = lib.counts(s.now)?
+        }
+        .SetMode(m) => {
+            s.mode = m
+            if m == Mode.Preview { s.edit_cell = NO_CELL }
+        }
+        .ExportMd => {
+            s.menu = Menu.None
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            if lib.page(pid, false)? is .Some(p) {
+                s.status = write_export(sheaf.safe_file_name(p.summary.title, "md"), sheaf.page_markdown(p))
+            }
+        }
+        .ExportHtml => {
+            s.menu = Menu.None
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            if lib.page(pid, false)? is .Some(p) {
+                let label = sheaf.tasks.format_timestamp(sheaf.tasks.moment_of_ms(p.summary.updated_at))
+                s.status = write_export(sheaf.safe_file_name(p.summary.title, "html"), sheaf.page_html(p, lib, s.now, label))
+            }
+        }
+        .ExportBook(id) => {
+            s.menu = Menu.None
+            let book = if id.is_empty() { if s.page is .Some(p) { p.book_id.clone() } else { "" } } else { id.clone() }
+            if book.is_empty() { return }
+            if sheaf.book_markdown(lib, book)? is .Some((name, content)) {
+                s.status = write_export(name, content)
+            }
+        }
+        .CopyLink => {
+            let pid = page_id(s)
+            if pid.is_empty() { return }
+            s.status = if copy_text("sheaf://page/$pid") { "Copied internal link sheaf://page/$pid" } else { "Could not copy" }
+        }
+        .ToggleTask { cell, line, cancel } => {
+            let _ = lib.toggle_task(cell, line, cancel, s.settings.auto_timestamp, s.now)?
+            load_tasks(lib, mut s)?
+            s.counts = lib.counts(s.now)?
+            for c in s.cells { if c.id == cell { reload_page(lib, mut s)?; break } }
+        }
+        .PreviewToggle { cell, line, cancel } => {
+            if cell >= s.cells.len() { return }
+            let content = cell_text(s.cells[cell])
+            let o = sheaf.tasks.ToggleOptions { auto_timestamp: s.settings.auto_timestamp, now: s.now }
+            let next = if cancel { sheaf.tasks.toggle_cancelled(content, line, o) } else { sheaf.tasks.toggle_done(content, line, o) }
+            set_cell_text(mut s.cells[cell], next)
+            save_cell(lib, mut s, cell)?
+            s.counts = lib.counts(s.now)?
+        }
+        .TaskStatus(f) => { s.task_status = f; load_tasks(lib, mut s)? }
+        .TaskToday => { s.task_today = !s.task_today; load_tasks(lib, mut s)? }
+        .TaskOverdue => { s.task_overdue = !s.task_overdue; load_tasks(lib, mut s)? }
+        .TaskBook(b) => { s.task_book = b; s.menu = Menu.None; load_tasks(lib, mut s)? }
+        .TaskPriority(p) => { s.task_priority = p; s.menu = Menu.None; load_tasks(lib, mut s)? }
+        .TaskArchive => { s.task_archive = !s.task_archive; load_tasks(lib, mut s)? }
+        .TaskTag(t) => {
+            let same = s.task_tag is .Some(cur) && cur == t
+            s.task_tag = if same { .None } else { .Some(t.clone()) }
+            load_tasks(lib, mut s)?
+        }
+        .TaskSearch(change) => {
+            let _ = s.task_search.apply_change(change)
+            load_tasks(lib, mut s)?
+        }
+        .OpenMenu(m) => { s.menu = if s.menu == m { Menu.None } else { m } }
+        .CloseMenu => { s.menu = Menu.None }
+        .OpenModal(m) => {
+            s.menu = Menu.None
+            s.modal = m
+            if m == Modal.Settings { load_info(lib, mut s) }
+            if m == Modal.Presentation { s.slide = s.active }
+        }
+        .CloseModal => { s.modal = Modal.None; s.menu = Menu.None }
+        .Escape => {
+            if s.menu != Menu.None { s.menu = Menu.None } else if s.modal != Modal.None { s.modal = Modal.None } else if s.renaming is .Some(_) { s.renaming = .None } else if s.new_book_open { s.new_book_open = false } else { s.edit_cell = NO_CELL }
+        }
+        .NewBookToggle => {
+            s.new_book_open = !s.new_book_open
+            s.new_book.set("")
+            if s.new_book_open { cmds.focus(new_book_id()) }
+        }
+        .NewBookName(change) => { let _ = s.new_book.apply_change(change) }
+        .CreateBook => {
+            let name = std.text.trim(s.new_book.value)
+            if name.is_empty() { s.new_book_open = false; return }
+            let b = lib.create_book(name, "", "")?
+            s.new_book.set("")
+            s.new_book_open = false
+            s.nav = Nav.Book(b.id.clone())
+            s.pane = Pane.Pages
+            refresh(lib, mut s)?
+            s.status = "Created book ${b.name}"
+        }
+        .StartRename(id) => {
+            for b in s.books { if b.id == id { s.rename.set(b.name) } }
+            s.rename.select_all()
+            s.renaming = .Some(id.clone())
+            cmds.focus(rename_id())
+        }
+        .RenameField(change) => { let _ = s.rename.apply_change(change) }
+        .CommitRename => {
+            let .Some(id) = s.renaming else { return }
+            let name = std.text.trim(s.rename.value)
+            let book = id.clone()
+            s.renaming = .None
+            if name.is_empty() { return }
+            lib.rename_book(book, name)?
+            refresh(lib, mut s)?
+            reload_page(lib, mut s)?
+        }
+        .DeleteBook(id) => {
+            let book_id = id.clone()
+            if lib.delete_book(book_id)? {
+                if s.nav is .Book(cur) { if cur == id { s.nav = Nav.View(.All) } }
+                refresh(lib, mut s)?
+                reload_page(lib, mut s)?
+                s.status = "Deleted the book; its pages are in the Trash"
+            }
+        }
+        .LibNameField(change) => { let _ = s.lib_name_field.apply_change(change) }
+        .SaveLibName => {
+            lib.set_name(s.lib_name_field.value)?
+            load_info(lib, mut s)
+            s.settings.remember(lib.path, s.lib_name, s.now_ms)
+            persist_settings(mut s)
+            s.status = "Library renamed"
+        }
+        .LibraryTab(t) => { s.library_tab = t }
+        .NewLibName(change) => { let _ = s.new_lib_name.apply_change(change) }
+        .LibraryPath(change) => { let _ = s.library_path.apply_change(change) }
+        .SubmitLibrary => {
+            let raw = std.text.trim(s.library_path.value)
+            if raw.is_empty() {
+                if s.library_tab == 0 && !std.text.trim(s.new_lib_name.value).is_empty() {
+                    let dir = std.path.join(sheaf.home_dir(), "Documents/Sheaf")
+                    s.switch_to = .Some(sheaf.library_file_name(std.path.join(dir, std.text.trim(s.new_lib_name.value))))
+                    s.modal = Modal.None
+                }
+                return
+            }
+            s.switch_to = .Some(sheaf.library_file_name(sheaf.resolve_path(raw)))
+            s.modal = Modal.None
+        }
+        .OpenRecent(path) => {
+            s.modal = Modal.None
+            if path != s.lib_path { s.switch_to = .Some(path) }
+        }
+        .ImportPath(change) => { let _ = s.import_path.apply_change(change) }
+        .Import => {
+            let path = sheaf.resolve_path(std.text.trim(s.import_path.value))
+            if std.text.trim(s.import_path.value).is_empty() { return }
+            let r = try { sheaf.import_quiver(lib, path)? } catch {
+                sheaf.ImportError { message } => {
+                    s.status = message
+                    return
+                }
+                _ => ?
+            }
+            let warn = if r.warnings.is_empty() { "" } else { " (${r.warnings.len()} warnings: ${std.text.join(r.warnings, "; ")})" }
+            s.status = "Imported ${r.pages_imported} pages, ${r.cells_imported} cells, ${r.attachments_imported} attachments$warn"
+            s.modal = Modal.None
+            refresh(lib, mut s)?
+            load_info(lib, mut s)
+        }
+        .SetTheme(t) => {
+            s.menu = Menu.None
+            s.settings.theme = t
+            resolve_theme(mut s)
+            persist_settings(mut s)
+        }
+        .SetCodeTheme(t) => {
+            s.menu = Menu.None
+            s.settings.code_theme = t.clone()
+            s.settings.code_theme_explicit = t != "auto"
+            persist_settings(mut s)
+        }
+        .FontSize { code, value } => {
+            if code {
+                let v = if value < 11 { 11 } else if value > 18 { 18 } else { value }
+                if v == s.settings.code_font_size { return }
+                s.settings.code_font_size = v
+            } else {
+                let v = if value < 12 { 12 } else if value > 20 { 20 } else { value }
+                if v == s.settings.font_size { return }
+                s.settings.font_size = v
+            }
+            persist_settings(mut s)
+        }
+        .AutoTimestamp => {
+            s.settings.auto_timestamp = !s.settings.auto_timestamp
+            persist_settings(mut s)
+        }
+        .Slide(d) => {
+            if s.cells.is_empty() { return }
+            let n = s.cells.len().to_i64()
+            let next = s.slide.to_i64() + d
+            s.slide = (if next < 0 { 0 } else if next >= n { n - 1 } else { next }).to_u64()
+        }
+        .ClearToast(seq) => { if seq == s.toast_seq { s.status = "" } }
+        .PresentSlides(on) => { s.present_slides = on }
+        .Notice(text) => { s.status = text.clone() }
+        .Resize { edge, phase, dx, win_w, body_w } => {
+            match phase {
+                .Start => {
+                    // A second press soon after a click (no drag) is a double-click: reset.
+                    if s.edge_tap == .Some(edge) && s.now_ms - s.edge_tap_ms < 500 {
+                        reset_pane(mut s, edge)
+                        s.edge_tap = .None
+                    }
+                    s.drag = .Some(edge)
+                    s.drag_from = pane_size(s, edge)
+                    s.drag_moved = false
+                }
+                .Move => {
+                    if s.drag != .Some(edge) { return }
+                    if dx != 0.0 { s.drag_moved = true }
+                    set_pane(mut s, edge, s.drag_from, dx, win_w, body_w)
+                }
+                .End => {
+                    if s.drag != .Some(edge) { return }
+                    s.drag = .None
+                    if s.drag_moved {
+                        s.edge_tap = .None
+                        persist_settings(mut s)
+                    } else {
+                        s.edge_tap = .Some(edge)
+                        s.edge_tap_ms = s.now_ms
+                    }
+                }
+            }
+        }
+        .ResizeBy { edge, dx, win_w, body_w } => {
+            set_pane(mut s, edge, pane_size(s, edge), dx, win_w, body_w)
+            persist_settings(mut s)
+        }
+        .ResetPane(edge) => {
+            reset_pane(mut s, edge)
+            persist_settings(mut s)
+        }
+        .Attach => {
+            if s.page is .None || s.active >= s.cells.len() { return }
+            let ci = s.active
+            let kind = s.cells[ci].kind
+            if kind != sheaf.CellType.Markdown && kind != sheaf.CellType.Text { return }
+            s.menu = Menu.None
+            // A Text cell takes the file at its caret, as the rich-text editor did; a Markdown
+            // cell gets it appended, as the browser build's Attach button did.
+            if kind == sheaf.CellType.Text && s.edit_cell == ci && s.edit_line < s.cells[ci].lines.len() {
+                let sel = s.cells[ci].lines[s.edit_line].selection
+                s.ask = .Pick { cell: ci, line: s.edit_line, col: sel.caret, at_caret: true }
+            } else {
+                s.ask = .Pick { cell: ci, line: 0, col: 0, at_caret: false }
+            }
+        }
+        .Attached { cell, line, col, at_caret, files } => {
+            attach_files(lib, mut s, cell, line, col, at_caret, files, mut cmds)?
+        }
+        .PasteText { cell, line, anchor, caret } => {
+            if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
+            let .Some(t) = clipboard_text() else { return }
+            insert_text(mut s, cell, line, anchor, caret, t, mut cmds)
+            save_cell(lib, mut s, cell)?
+        }
+        .Quit => { cmds.quit() }
+    }
+}
+
+pub fn new_book_id() -> ui.Id { ui.key("root").child("app").child("side").child("body").child("newbook").child("f") }
+pub fn rename_id() -> ui.Id { ui.key("root").child("app").child("side").child("body").child("rename") }
+
+// ---------------------------------------------------------------- pane dividers
+
+priv fn clampf(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+priv fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+priv fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// A divider's current width, or the editor's percent of a split.
+pub fn pane_size(s: State, edge: Edge) -> f32 {
+    match edge {
+        .Sidebar => s.settings.sidebar_width
+        .PageList => s.settings.page_list_width
+        .Split => s.settings.split_ratio
+    }
+}
+
+priv fn reset_pane(mut s: State, edge: Edge) {
+    match edge {
+        .Sidebar => s.settings.sidebar_width = sheaf.DEFAULT_SIDEBAR_WIDTH
+        .PageList => s.settings.page_list_width = sheaf.DEFAULT_PAGE_LIST_WIDTH
+        .Split => s.settings.split_ratio = sheaf.DEFAULT_SPLIT_RATIO
+    }
+}
+
+/// Moves a divider `dx` points from `from`, within the browser build's limits: the sidebar
+/// 170-440 and the page list 200-540 points, both leaving the workspace 720 points in Split
+/// (460 otherwise); the split keeps the editor 440 and the preview 280 points wide, between
+/// 25% and 80%.
+pub fn set_pane(mut s: State, edge: Edge, from: f32, dx: f32, win_w: f32, body_w: f32) {
+    let min_workspace: f32 = if s.mode == Mode.Split { 720.0 } else { 460.0 }
+    match edge {
+        .Sidebar => {
+            let list = if s.pane == Pane.Tasks { 0.0 } else { s.settings.page_list_width }
+            let hi = maxf(170.0, minf(440.0, win_w - list - min_workspace))
+            s.settings.sidebar_width = clampf(from + dx, 170.0, hi)
+        }
+        .PageList => {
+            let hi = maxf(200.0, minf(540.0, win_w - s.settings.sidebar_width - min_workspace))
+            s.settings.page_list_width = clampf(from + dx, 200.0, hi)
+        }
+        .Split => {
+            let cw = if body_w > 0.0 { body_w } else { 1000.0 }
+            let lo = minf(75.0, maxf(25.0, 440.0 / cw * 100.0))
+            let hi = maxf(lo, minf(80.0, 100.0 - 280.0 / cw * 100.0))
+            s.settings.split_ratio = clampf(from + dx / cw * 100.0, lo, hi)
+        }
+    }
+}
+
+/// Stores `files` in the library as attachments of the open page and links them from `cell`:
+/// at the caret when `at_caret`, else appended (a Markdown cell gets `\n![name](url)\n`, as
+/// the browser build's Attach button wrote; a Text cell a new line).
+priv fn attach_files(lib: sheaf.Library, mut s: State, cell: u64, line: u64, col: u64, at_caret: bool, files: Vec<sheaf.NewFile>, mut cmds: ui.Cmds<Msg>)
+    needs { sheaf.Sql, std.sys.Clock, std.sys.Random } fails { sheaf.SqlError } {
+    if cell >= s.cells.len() || files.is_empty() { return }
+    let .Some(p) = s.page else { return }
+    let pid = p.id.clone()
+    let snippets: Vec<str> = []
+    let last = ""
+    for f in files {
+        let att = lib.create_attachment(.Some(pid.clone()), f.name, f.mime, f.data)?
+        snippets.push(sheaf.attachment_markdown(att))
+        last = att.filename.clone()
+    }
+    let joined = sheaf.tasks.join_lines(snippets)
+    let rich = is_rich(s.cells[cell].kind)
+    if at_caret {
+        let li = clamp(line, s.cells[cell].lines.len() - 1)
+        insert_text(mut s, cell, li, col, col, joined, mut cmds)
+    } else {
+        let content = cell_text(s.cells[cell])
+        let next = if !rich { "$content\n$joined\n" } else if std.text.trim(content).is_empty() { joined } else { "$content\n$joined" }
+        set_cell_text(mut s.cells[cell], next)
+        if s.edit_cell == cell && s.edit_line >= s.cells[cell].lines.len() { s.edit_cell = NO_CELL }
+    }
+    save_cell(lib, mut s, cell)?
+    s.attachments += files.len().to_i64()
+    let n = files.len()
+    toast(mut s, if n > 1 { "Attached $n files within Library" } else if rich { "Stored \"$last\" within Library" } else { "Attached \"$last\" within Library" }, mut cmds)
+}
+
+/// Opens a file attachment with its default app, from a scratch copy (as the browser build
+/// opened `/api/attachments/<id>` in a tab).
+priv fn open_attachment(lib: sheaf.Library, mut s: State, id: str)
+    needs { sheaf.Sql, std.sys.Process, std.sys.Fs, std.sys.Env } fails { sheaf.SqlError } {
+    let .Some((a, data)) = lib.attachment(id)? else { s.status = "Attachment not found"; return }
+    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "sheaf-attachments")
+    let dir = std.path.join(root, a.id)
+    let path = std.path.join(dir, sheaf.scratch_file_name(a.filename))
+    let written = try {
+        if !(std.sys.Fs.exists(root) ?? false) { std.sys.Fs.create_dir(root)? }
+        if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir(dir)? }
+        std.sys.Fs.write_atomic(path, data.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written { s.status = "Could not write $path"; return }
+    let cmd = std.sys.command("open")
+    std.sys.arg(mut cmd, path)
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => s.status = "Could not open ${a.filename}"
+        std.sys.Nonzero { .. } => s.status = "Could not open ${a.filename}"
+    }
+}
+
+/// Follows a link from a preview: a wiki link `[[title]]`, `sheaf://page/<id>`, or a URL (opened
+/// with the system browser).
+priv fn open_link(lib: sheaf.Library, mut s: State, target: str, mut cmds: ui.Cmds<Msg>)
+    needs { sheaf.Sql, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env } fails { sheaf.SqlError } {
+    if target.starts_with("[[") && target.ends_with("]]") {
+        let title = std.text.lower(std.text.trim(target[2..target.len() - 2]))
+        let all = lib.list_pages(sheaf.PageFilter { view: .Some(.All) })?
+        for p in all {
+            if std.text.lower(p.title) == title {
+                open_page(lib, mut s, p.id, mut cmds)?
+                return
+            }
+        }
+        s.status = "No page titled \"${target[2..target.len() - 2]}\""
+        return
+    }
+    if target.starts_with("sheaf://page/") {
+        open_page(lib, mut s, target[13..target.len()].clone(), mut cmds)?
+        return
+    }
+    if sheaf.attachment_id(target) is .Some(id) {
+        open_attachment(lib, mut s, id)?
+        return
+    }
+    if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
+        let cmd = std.sys.command("open")
+        std.sys.arg(mut cmd, target)
+        try { let _ = std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { .. } => s.status = "Could not open $target"
+            std.sys.Nonzero { .. } => s.status = "Could not open $target"
+        }
+    }
+}
+
+pub const DIAGRAM_TEMPLATES: [(str, str); 4] = [
+    ("Flowchart", "flowchart LR\n  A[\"Input\"] --> B{\"Process\"}\n  B -->|\"Success\"| C[\"Output\"]\n  B -->|\"Error\"| D[\"Retry\"]")
+    ("Sequence", "sequenceDiagram\n  participant User\n  participant Sheaf\n  participant SQLite\n  User->>Sheaf: Edit Cell\n  Sheaf->>SQLite: UPDATE cells + FTS5\n  SQLite-->>Sheaf: OK")
+    ("State", "stateDiagram-v2\n  [*] --> Pending\n  Pending --> Done: Cmd+D\n  Pending --> Cancelled: Alt+C\n  Done --> Archived: Cmd+Shift+A")
+    ("ER Diagram", "erDiagram\n  BOOK ||--o{ PAGE : contains\n  PAGE ||--o{ CELL : has\n  PAGE ||--o{ ATTACHMENT : stores")
+]
+
+priv fn line_key(lib: sheaf.Library, mut s: State, ci: u64, li: u64, key: Key, mut cmds: ui.Cmds<Msg>)
+    needs { sheaf.Sql, std.sys.Clock, std.sys.Process } fails { sheaf.SqlError } {
+    let todo = s.cells[ci].kind == sheaf.CellType.Todo
+    let line = s.cells[ci].lines[li].value.clone()
+    let sel = s.cells[ci].lines[li].selection
+    let a = if sel.anchor < sel.caret { sel.anchor } else { sel.caret }
+    let b = if sel.anchor < sel.caret { sel.caret } else { sel.anchor }
+    let opts = sheaf.tasks.ToggleOptions { auto_timestamp: s.settings.auto_timestamp, now: s.now }
+    match key {
+        .Enter => {
+            let indent = sheaf.tasks.leading_whitespace(line)
+            let before = line[0..a].clone()
+            let after = line[b..line.len()].clone()
+            let new_indent = if todo || s.cells[ci].kind == sheaf.CellType.Code { indent.clone() } else { "" }
+            if todo {
+                before = sheaf.tasks.expand_dates(before, s.now)
+                if b == line.len() && sheaf.tasks.is_project_line(line) { new_indent = "$new_indent  " }
+                if a <= indent.len() { after = std.text.trim_start(after) }
+            }
+            let off = offset_of(s.cells[ci], li, 0) + before.len() + 1 + new_indent.len()
+            let head = offset_of(s.cells[ci], li, 0)
+            let content = cell_text(s.cells[ci])
+            let rest_start = head + line.len()
+            let next = "${content[0..head]}$before\n$new_indent$after${content[rest_start..content.len()]}"
+            set_cell_text(mut s.cells[ci], next)
+            place(mut s, ci, off, mut cmds)
+            save_cell(lib, mut s, ci)?
+        }
+        .Backspace => {
+            if a == 0 && b == 0 {
+                if li == 0 { return }
+                let prev_len = s.cells[ci].lines[li - 1].value.len()
+                let off = offset_of(s.cells[ci], li - 1, prev_len)
+                let content = cell_text(s.cells[ci])
+                // Drop the newline before this line.
+                let next = "${content[0..off]}${content[off + 1..content.len()]}"
+                set_cell_text(mut s.cells[ci], next)
+                place(mut s, ci, off, mut cmds)
+            } else {
+                let _ = s.cells[ci].lines[li].apply_change(ui.FieldChange { operation: .Backspace, selection: sel })
+            }
+            save_cell(lib, mut s, ci)?
+        }
+        .Delete => {
+            if a == b && a == line.len() {
+                if li + 1 >= s.cells[ci].lines.len() { return }
+                let off = offset_of(s.cells[ci], li, a)
+                let content = cell_text(s.cells[ci])
+                let next = "${content[0..off]}${content[off + 1..content.len()]}"
+                set_cell_text(mut s.cells[ci], next)
+                place(mut s, ci, off, mut cmds)
+            } else {
+                let _ = s.cells[ci].lines[li].apply_change(ui.FieldChange { operation: .ForwardDelete, selection: sel })
+            }
+            save_cell(lib, mut s, ci)?
+        }
+        .Up => {
+            if li > 0 { focus_line(mut s, ci, li - 1, sel.caret, mut cmds) } else if ci > 0 {
+                let last = s.cells[ci - 1].lines.len() - 1
+                focus_line(mut s, ci - 1, last, sel.caret, mut cmds)
+            } else { s.cells[ci].lines[li].select(0, 0) }
+        }
+        .Down => {
+            if li + 1 < s.cells[ci].lines.len() { focus_line(mut s, ci, li + 1, sel.caret, mut cmds) } else if ci + 1 < s.cells.len() {
+                focus_line(mut s, ci + 1, 0, sel.caret, mut cmds)
+            } else { s.cells[ci].lines[li].select(line.len(), line.len()) }
+        }
+        .Tab => {
+            let content = cell_text(s.cells[ci])
+            let pos = offset_of(s.cells[ci], li, sel.caret)
+            if todo && a == b {
+                if sheaf.tasks.tab_complete(content, pos, s.now) is .Some(edit) {
+                    set_cell_text(mut s.cells[ci], edit.content)
+                    place(mut s, ci, edit.caret, mut cmds)
+                    save_cell(lib, mut s, ci)?
+                    return
+                }
+            }
+            if todo {
+                s.cells[ci].lines[li].set("  $line")
+                s.cells[ci].lines[li].select(sel.anchor + 2, sel.caret + 2)
+            } else {
+                s.cells[ci].lines[li].set("${line[0..a]}  ${line[b..line.len()]}")
+                s.cells[ci].lines[li].select(a + 2, a + 2)
+            }
+            save_cell(lib, mut s, ci)?
+        }
+        .ShiftTab => {
+            let n: u64 = 0
+            while n < 2 && n < line.len() && line.byte(n) == ' ' { n += 1 }
+            if n == 0 && line.len() > 0 && line.byte(0) == '\t' { n = 1 }
+            if n == 0 { return }
+            s.cells[ci].lines[li].set(line[n..line.len()])
+            let na = if sel.anchor >= n { sel.anchor - n } else { 0 }
+            let nc = if sel.caret >= n { sel.caret - n } else { 0 }
+            s.cells[ci].lines[li].select(na, nc)
+            save_cell(lib, mut s, ci)?
+        }
+        .NewTask => {
+            if !todo { return }
+            let content = sheaf.tasks.expand_dates(cell_text(s.cells[ci]), s.now)
+            let r = sheaf.tasks.new_task_at(content, li, s.now)
+            set_cell_text(mut s.cells[ci], r.content)
+            focus_line(mut s, ci, r.line, r.column, mut cmds)
+            save_cell(lib, mut s, ci)?
+        }
+        .Done => {
+            if !todo { return }
+            let next = sheaf.tasks.toggle_done(cell_text(s.cells[ci]), li, opts)
+            set_cell_text(mut s.cells[ci], next)
+            focus_line(mut s, ci, li, 99999, mut cmds)
+            save_cell(lib, mut s, ci)?
+            s.counts = lib.counts(s.now)?
+        }
+        .Cancel => {
+            if !todo { return }
+            let next = sheaf.tasks.toggle_cancelled(cell_text(s.cells[ci]), li, opts)
+            set_cell_text(mut s.cells[ci], next)
+            focus_line(mut s, ci, li, 99999, mut cmds)
+            save_cell(lib, mut s, ci)?
+            s.counts = lib.counts(s.now)?
+        }
+        .Archive => {
+            if !todo { return }
+            let (next, moved) = sheaf.tasks.archive(cell_text(s.cells[ci]), s.now)
+            if moved == 0 { s.status = "No completed or cancelled tasks to archive"; return }
+            set_cell_text(mut s.cells[ci], next)
+            focus_line(mut s, ci, li, 0, mut cmds)
+            save_cell(lib, mut s, ci)?
+            s.status = if moved == 1 { "Archived 1 task to Archive:" } else { "Archived $moved tasks to Archive:" }
+        }
+        .Paste => {
+            // The main loop looks at the pasteboard: files and images are attached, text pasted.
+            s.ask = .Paste { cell: ci, line: li, anchor: sel.anchor, caret: sel.caret }
+        }
+        .Escape => {
+            s.edit_cell = NO_CELL
+            cmds.focus(ui.Id.none())
+        }
+        .OpenUrl => {
+            let urls = sheaf.tasks.extract_urls(line)
+            if urls.is_empty() { s.status = "No URL on this line"; return }
+            let cmd = std.sys.command("open")
+            std.sys.arg(mut cmd, urls[0])
+            try { let _ = std.sys.Process.run(cmd)? } catch {
+                std.sys.IoError { .. } => s.status = "Could not open ${urls[0]}"
+                std.sys.Nonzero { .. } => s.status = "Could not open ${urls[0]}"
+            }
+        }
+    }
+}

@@ -1,0 +1,27 @@
+/// Sheaf: a local programmer's notebook backed by self-contained SQLite libraries,
+/// with PlainTasks To Do cells. A native desktop app (no browser).
+Package {
+    name: "sheaf"
+    version: "2.0.0"
+    src: "src"
+    entry: "sheaf.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "md", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["sheaf_sql_*", "sheaf_native_*"]
+        macos: Link {
+            c_sources: ["native/sheaf_sqlite.c", "native/sheaf_mac.m"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-fobjc-arc"]
+            libs: ["sqlite3"]
+            frameworks: ["AppKit", "ImageIO", "CoreGraphics", "Foundation"]
+        }
+        linux: Link {
+            c_sources: ["native/sheaf_sqlite.c", "native/sheaf_native_stub.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["sqlite3"]
+        }
+    }
+}

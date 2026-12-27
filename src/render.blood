@@ -1,0 +1,267 @@
+/// Parses markdown cell sources into styled blocks for the native preview.
+namespace sheaf.render
+
+// ---------------------------------------------------------------- full markdown model (via `md`)
+
+/// A styled piece of inline text.
+pub struct MRun {
+    text: str
+    bold: bool = false
+    italic: bool = false
+    code: bool = false
+    strike: bool = false
+    /// A link target: a URL, `sheaf://page/<id>`, or `[[title]]` for a wiki link.
+    link: str = ""
+    /// For an image, its source; `text` is then its alt text.
+    image: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum MKind { Heading, Para, Code, Rule, Table, Image }
+
+/// One rendered block: a heading, a paragraph (possibly a list item's first paragraph),
+/// a fenced code block, a rule, a table or an image.
+pub struct MBlock {
+    kind: MKind
+    /// Heading level.
+    level: u64 = 0
+    /// List nesting depth (0 outside lists).
+    depth: u64 = 0
+    /// Blockquote nesting depth.
+    quote: u64 = 0
+    /// The marker of a list item's first paragraph: `•`, `◦`, `1.`, `☐` or `☑`.
+    marker: str = ""
+    runs: Vec<MRun> = []
+    code: str = ""
+    lang: str = ""
+    /// Table rows of cells; row 0 is the header.
+    rows: Vec<Vec<Vec<MRun>>> = []
+    /// An image's source and alt text.
+    src: str = ""
+    alt: str = ""
+    /// Continues the paragraph of the block before it (text and images of one paragraph are
+    /// separate blocks), so no paragraph margin goes between them.
+    joined: bool = false
+}
+
+priv fn bytes_str(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// Splits `[[Title]]` wiki links out of a text run.
+priv fn push_text(mut out: Vec<MRun>, text: str, base: MRun) {
+    let i: u64 = 0
+    let start: u64 = 0
+    let n = text.len()
+    while i + 1 < n {
+        if text.byte(i) == '[' && text.byte(i + 1) == '[' {
+            let close = text.find_from("]]", i + 2) ?? n
+            if close < n {
+                if i > start {
+                    let r = base.clone()
+                    r.text = text[start..i].clone()
+                    out.push(r)
+                }
+                let title = text[i + 2..close].clone()
+                let r = base.clone()
+                r.text = title.clone()
+                r.link = "[[$title]]"
+                out.push(r)
+                i = close + 2
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if start < n {
+        let r = base.clone()
+        r.text = text[start..n].clone()
+        out.push(r)
+    }
+}
+
+struct InlineAcc {
+    out: Vec<MRun> = []
+    bold: u64 = 0
+    em: u64 = 0
+    del: u64 = 0
+    link: str = ""
+    image: u64 = 0
+}
+
+priv fn inline_ev(mut acc: InlineAcc, ev: md.Inline) {
+    let base = MRun { text: "", bold: acc.bold > 0, italic: acc.em > 0, strike: acc.del > 0, link: acc.link.clone() }
+    // Text inside an image is its alt text.
+    if acc.image > 0 && acc.out.len() > 0 {
+        let k = acc.out.len() - 1
+        match ev {
+            .Text { text } => { acc.out[k].text = "${acc.out[k].text}${bytes_str(text)}"; return }
+            .Code { text } => { acc.out[k].text = "${acc.out[k].text}${bytes_str(text)}"; return }
+            _ => ()
+        }
+    }
+    match ev {
+        .Text { text } => { push_text(mut acc.out, bytes_str(text), base) }
+        .Code { text } => {
+            let r = base.clone()
+            r.text = bytes_str(text)
+            r.code = true
+            acc.out.push(r)
+        }
+        .Html { text } => { push_text(mut acc.out, bytes_str(text), base) }
+        .Autolink { kind, text, .. } => {
+            let t = bytes_str(text)
+            let r = base.clone()
+            r.text = t.clone()
+            r.link = match kind {
+                .Email => "mailto:$t"
+                .Www => "http://$t"
+                _ => t.clone()
+            }
+            acc.out.push(r)
+        }
+        .Open { tag } => {
+            match tag {
+                .Em => acc.em += 1
+                .Strong => acc.bold += 1
+                .Del => acc.del += 1
+            }
+        }
+        .Close { tag } => {
+            match tag {
+                .Em => { if acc.em > 0 { acc.em -= 1 } }
+                .Strong => { if acc.bold > 0 { acc.bold -= 1 } }
+                .Del => { if acc.del > 0 { acc.del -= 1 } }
+            }
+        }
+        .Link { dest, .. } => { acc.link = bytes_str(dest) }
+        .EndLink => { acc.link = "" }
+        .Image { dest, .. } => {
+            acc.image += 1
+            let r = base.clone()
+            r.image = bytes_str(dest)
+            acc.out.push(r)
+        }
+        .EndImage => { if acc.image > 0 { acc.image -= 1 } }
+        .Break { kind } => {
+            let r = base.clone()
+            r.text = if kind == md.BreakKind.Hard { "\n" } else { " " }
+            acc.out.push(r)
+        }
+    }
+}
+
+/// Inline markdown of `text` as styled runs; image runs carry their source in `image`.
+pub fn inline_runs(mut sc: md.Inlines, text: [u8], cell: bool) -> Vec<MRun> {
+    let acc = InlineAcc {}
+    if cell { sc.parse_cell(text) { ev => inline_ev(mut acc, ev) } } else { sc.parse(text) { ev => inline_ev(mut acc, ev) } }
+    acc.out
+}
+
+/// Runs for places that show text only (headings, table cells): images become their alt text.
+pub fn text_runs(runs: Vec<MRun>) -> Vec<MRun> {
+    let out: Vec<MRun> = []
+    for r in runs {
+        if r.image.is_empty() { out.push(r.clone()) } else if !r.text.is_empty() {
+            let t = r.clone()
+            t.image = ""
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn blank_runs(runs: Vec<MRun>) -> bool {
+    for r in runs { if !std.text.trim(r.text).is_empty() { return false } }
+    true
+}
+
+/// Pushes a paragraph, split around its images: each image becomes an `Image` block and the
+/// text between them paragraphs joined to their neighbours.
+priv fn push_para(mut out: Vec<MBlock>, runs: Vec<MRun>, depth: u64, quote: u64, marker: str) {
+    let cur: Vec<MRun> = []
+    let first = true
+    for r in runs {
+        if r.image.is_empty() { cur.push(r.clone()); continue }
+        if !blank_runs(cur) {
+            out.push(MBlock { kind: .Para, depth, quote, marker: if first { marker.clone() } else { "" }, runs: cur.clone(), joined: !first })
+            first = false
+        }
+        cur = []
+        out.push(MBlock { kind: .Image, depth, quote, src: r.image.clone(), alt: r.text.clone(), joined: !first })
+        first = false
+    }
+    if first || !blank_runs(cur) {
+        out.push(MBlock { kind: .Para, depth, quote, marker: if first { marker.clone() } else { "" }, runs: cur.clone(), joined: !first })
+    }
+}
+
+priv fn bullet_for(depth: u64) -> str {
+    if depth <= 1 { "•" } else if depth == 2 { "◦" } else { "▪" }
+}
+
+/// Parses GitHub-flavoured markdown into display blocks.
+pub fn parse_md(src: str) -> Vec<MBlock> {
+    let out: Vec<MBlock> = []
+    let quote: u64 = 0
+    let depth: u64 = 0
+    let marker = ""
+    md.parse_events(src, md.Flavor.Gfm) { batch, mut sc =>
+        let text = batch.text
+        for i in 0..batch.events.len() {
+            match batch.events[i] {
+                .Quote { count } => quote += count
+                .EndQuote { count } => { quote = if quote >= count { quote - count } else { 0 } }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { depth += 1 }
+                    marker = match task {
+                        .Unchecked => "☐"
+                        .Checked => "☑"
+                        .None => match kind {
+                            .Bullet => bullet_for(depth)
+                            .Ordered { start } => "$start."
+                        }
+                    }
+                }
+                .EndItem => ()
+                .EndList { count, .. } => { depth = if depth >= count { depth - count } else { 0 } }
+                .Heading { level, text: span } => {
+                    out.push(MBlock { kind: .Heading, level, quote, runs: text_runs(inline_runs(mut sc, span.slice(text), false)) })
+                }
+                .Para { text: span, .. } => {
+                    push_para(mut out, inline_runs(mut sc, span.slice(text), false), depth, quote, marker)
+                    marker = ""
+                }
+                .Rule => out.push(MBlock { kind: .Rule, quote })
+                .Code { info, text: span } => {
+                    let body = bytes_str(span.slice(text))
+                    if body.ends_with("\n") { body = body[0..body.len() - 1].clone() }
+                    out.push(MBlock { kind: .Code, depth, quote, code: body, lang: std.text.trim(bytes_str(info.slice(text))) })
+                }
+                .Raw { text: span } => {
+                    out.push(MBlock { kind: .Para, depth, quote, runs: [MRun { text: bytes_str(span.slice(text)) }] })
+                }
+                .Table { text: span, layout } => {
+                    let tt = span.slice(text)
+                    let rows: Vec<Vec<Vec<MRun>>> = []
+                    let head: Vec<Vec<MRun>> = []
+                    for c in layout.start..layout.end {
+                        head.push(text_runs(inline_runs(mut sc, batch.columns[c].cell.slice(tt), true)))
+                    }
+                    rows.push(head)
+                    let body = bytes_str(tt[layout.body..tt.len()])
+                    for row in std.text.split(body, "\n") {
+                        if std.text.trim(row).is_empty() { continue }
+                        let spans: Vec<md.Span> = []
+                        let rb = std.bytes.of_str(row)
+                        md.split_table_row(rb.view_of(), mut spans)
+                        let cells: Vec<Vec<MRun>> = []
+                        for sp in spans { cells.push(text_runs(inline_runs(mut sc, sp.slice(rb.view_of()), true))) }
+                        rows.push(cells)
+                    }
+                    out.push(MBlock { kind: .Table, quote, rows })
+                }
+            }
+        }
+    }
+    out
+}

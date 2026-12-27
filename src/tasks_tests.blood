@@ -1,0 +1,245 @@
+namespace sheaf.tasks_tests
+
+/// 2026-12-07 14:30, a Monday.
+fn fixed() -> sheaf.tasks.Moment { sheaf.tasks.Moment { year: 2026, month: 12, day: 7, hour: 14, minute: 30 } }
+
+fn opts() -> sheaf.tasks.ToggleOptions { sheaf.tasks.ToggleOptions { now: fixed() } }
+
+fn lines(xs: [str]) -> str { sheaf.tasks.join_lines(xs) }
+
+fn tab(content: str, pos: u64) -> Option<sheaf.tasks.Edit> { sheaf.tasks.tab_complete(content, pos, fixed()) }
+
+fn edit(content: str, caret: u64) -> Option<sheaf.tasks.Edit> { .Some(sheaf.tasks.Edit { content: content.clone(), caret }) }
+
+test "parses nested projects, task states, tags, priority, due dates and URLs" {
+    let doc = lines([
+        "Launch:",
+        "  ☐ Fix critical crash @critical @due(2026-12-05) https://example.com/issue/1",
+        "  Backend:",
+        "    ☐ Write API docs @high @today @due(2026-12-07)",
+        "    ✔ Setup SQLite schema @done(2026-12-06 09:00)",
+        "    ✘ Legacy XML sync @cancelled(2026-12-06 11:00)",
+        "    Just a regular note line",
+    ])
+    let ls = sheaf.tasks.parse(doc, fixed())
+    assert ls[0].kind == sheaf.tasks.Kind.Project
+    assert ls[0].text == "Launch"
+    assert ls[1].kind == sheaf.tasks.Kind.Task
+    assert ls[1].status == .Some(sheaf.tasks.Status.Pending)
+    assert ls[1].priority == .Some(sheaf.tasks.Priority.Critical)
+    assert ls[1].due_date == .Some("2026-12-05")
+    assert ls[1].is_overdue
+    assert ls[1].urls.len() == 1 && ls[1].urls[0] == "https://example.com/issue/1"
+    assert ls[1].project_path.len() == 1 && ls[1].project_path[0] == "Launch"
+    assert ls[3].project_path.len() == 2 && ls[3].project_path[1] == "Backend"
+    assert ls[3].is_due_today
+    assert ls[3].is_today
+    assert ls[3].priority == .Some(sheaf.tasks.Priority.High)
+    assert ls[4].status == .Some(sheaf.tasks.Status.Done)
+    assert ls[5].status == .Some(sheaf.tasks.Status.Cancelled)
+    assert ls[6].kind == sheaf.tasks.Kind.Note
+}
+
+test "alternative markers, empty tasks, archive headers and separators" {
+    let doc = lines(["- [ ] nope", "[x] done one", "[-] dropped", "☐", "* star", "Archive:", "  ✔ old @project(A)", "---", "＿＿＿"])
+    let ls = sheaf.tasks.parse(doc, fixed())
+    assert ls[0].status == .Some(sheaf.tasks.Status.Pending) && ls[0].text == "[ ] nope"
+    assert ls[1].status == .Some(sheaf.tasks.Status.Done) && ls[1].text == "done one"
+    assert ls[2].status == .Some(sheaf.tasks.Status.Cancelled)
+    assert ls[3].kind == sheaf.tasks.Kind.Task && ls[3].text == ""
+    assert ls[4].status == .Some(sheaf.tasks.Status.Pending)
+    assert ls[5].kind == sheaf.tasks.Kind.ArchiveHeader
+    assert ls[6].in_archive && ls[6].project_path[0] == "Archive"
+    assert sheaf.tasks.is_archive_separator("---") && sheaf.tasks.is_archive_separator("＿＿＿")
+    assert sheaf.tasks.is_archive_separator(sheaf.tasks.SECTION_SEPARATOR)
+    assert !sheaf.tasks.is_archive_separator("--")
+}
+
+test "project lines allow trailing tags but not URLs" {
+    assert sheaf.tasks.is_project_line("Project:")
+    assert sheaf.tasks.is_project_line("  Work: @high @due(+3)")
+    assert !sheaf.tasks.is_project_line("https:")
+    assert !sheaf.tasks.is_project_line(":")
+    assert !sheaf.tasks.is_project_line("☐ task:")
+    assert !sheaf.tasks.is_project_line("no colon here")
+    let ls = sheaf.tasks.parse("Work: @high", fixed())
+    assert ls[0].text == "Work" && ls[0].tags.len() == 1 && ls[0].tags[0].name == "high"
+}
+
+test "expands relative due-date shorthand" {
+    let n = fixed()
+    assert sheaf.tasks.resolve_relative_date("+3", n) == .Some("2026-12-10")
+    assert sheaf.tasks.resolve_relative_date("+2w", n) == .Some("2026-12-21")
+    assert sheaf.tasks.resolve_relative_date("+1m", n) == .Some("2027-01-07")
+    assert sheaf.tasks.resolve_relative_date("+1y", n) == .Some("2027-12-07")
+    assert sheaf.tasks.resolve_relative_date("-1", n) == .Some("2026-12-06")
+    assert sheaf.tasks.resolve_relative_date("today", n) == .Some("2026-12-07")
+    assert sheaf.tasks.resolve_relative_date("tomorrow", n) == .Some("2026-12-08")
+    assert sheaf.tasks.resolve_relative_date("yesterday", n) == .Some("2026-12-06")
+    assert sheaf.tasks.resolve_relative_date("15", n) == .Some("2026-12-15")
+    assert sheaf.tasks.resolve_relative_date("5", n) == .Some("2027-01-05")
+    assert sheaf.tasks.resolve_relative_date("friday", n) == .Some("2026-12-11")
+    assert sheaf.tasks.resolve_relative_date("mon", n) == .Some("2026-12-14")
+    assert sheaf.tasks.resolve_relative_date("2026-1-5", n) == .Some("2026-01-05")
+    assert sheaf.tasks.resolve_relative_date("2026-12-24 10:00", n) == .Some("2026-12-24")
+    assert sheaf.tasks.resolve_relative_date("26-3-4", n) == .Some("2026-03-04")
+    assert sheaf.tasks.resolve_relative_date("whenever", n) is .None
+    let text = "  ☐ Ship release @due(+3) @started(today)\n  ✔ Old @done(2026-12-01 08:00)"
+    let expanded = sheaf.tasks.expand_dates(text, n)
+    assert expanded.contains("@due(2026-12-10)")
+    assert expanded.contains("@started(2026-12-07)")
+    assert expanded.contains("@done(2026-12-01 08:00)")
+}
+
+test "calendar arithmetic follows JavaScript Date rollover" {
+    let jan31 = sheaf.tasks.Moment { year: 2027, month: 1, day: 31 }
+    assert sheaf.tasks.format_ymd(jan31.add_months(1)) == "2027-03-03"
+    assert sheaf.tasks.format_ymd(jan31.add_days(-31)) == "2026-12-31"
+    assert fixed().weekday() == 1
+    assert sheaf.tasks.Moment.from_minutes(fixed().minutes()) == fixed()
+}
+
+test "toggles done and cancelled with timestamps" {
+    let start = "Work:\n  ☐ Build parser @high"
+    let done = sheaf.tasks.toggle_done(start, 1, opts())
+    assert done == "Work:\n  ✔ Build parser @high @done(2026-12-07 14:30)"
+    let undone = sheaf.tasks.toggle_done(done, 1, opts())
+    assert undone == "Work:\n  ☐ Build parser @high"
+    let cancelled = sheaf.tasks.toggle_cancelled(done, 1, opts())
+    assert cancelled == "Work:\n  ✘ Build parser @high @cancelled(2026-12-07 14:30)"
+    let uncancelled = sheaf.tasks.toggle_cancelled(cancelled, 1, opts())
+    assert uncancelled == "Work:\n  ☐ Build parser @high"
+    let quiet = sheaf.tasks.toggle_done(start, 1, sheaf.tasks.ToggleOptions { auto_timestamp: false, now: fixed() })
+    assert quiet == "Work:\n  ✔ Build parser @high"
+    assert sheaf.tasks.toggle_done("  Buy milk", 0, opts()) == "  ✔ Buy milk @done(2026-12-07 14:30)"
+    assert sheaf.tasks.toggle_done("Work:", 0, opts()) == "Work:"
+}
+
+test "creates new tasks on project, task, note and blank lines" {
+    let r1 = sheaf.tasks.new_task_at("Project:", 0, fixed())
+    assert r1.content == "Project:\n  ☐ "
+    assert r1.line == 1
+    let r2 = sheaf.tasks.new_task_at("Project:\n  ☐ First", 1, fixed())
+    assert r2.content == "Project:\n  ☐ First\n  ☐ "
+    assert r2.line == 2
+    let r3 = sheaf.tasks.new_task_at("  Buy coffee", 0, fixed())
+    assert r3.content == "  ☐ Buy coffee"
+    let r4 = sheaf.tasks.new_task_at("Project:\n", 1, fixed())
+    assert r4.content == "Project:\n  ☐ " && r4.column == "  ☐ ".len()
+}
+
+test "archives done and cancelled tasks with @project breadcrumbs" {
+    let doc = lines([
+        "App:",
+        "  UI:",
+        "    ☐ Keep open",
+        "    ✔ Finish sidebar @done(2026-12-07 10:00)",
+        "      Sub-note about sidebar",
+        "    ✘ Drop IE11 @cancelled(2026-12-07 11:00)",
+    ])
+    let (content, count) = sheaf.tasks.archive(doc, fixed())
+    assert count == 2
+    assert content.contains("☐ Keep open")
+    assert content.contains("Archive:")
+    assert content.contains("✔ Finish sidebar @done(2026-12-07 10:00) @project(App / UI)")
+    assert content.contains("    Sub-note about sidebar")
+    assert content.contains("✘ Drop IE11 @cancelled(2026-12-07 11:00) @project(App / UI)")
+    let (again, count2) = sheaf.tasks.archive(content, fixed())
+    assert count2 == 0
+    assert again == content
+    let (third, n3) = sheaf.tasks.archive("✔ late\n${content}", fixed())
+    assert n3 == 1
+    assert third.contains("Archive:\n  ✔ late\n")
+    assert !third.starts_with("✔")
+}
+
+test "project ranges, completion stats and tag filter masks" {
+    let doc = lines(["Alpha:", "  ☐ Task A @backend", "  ✔ Task B @frontend", "Beta:", "  ☐ Task C @backend"])
+    let st = sheaf.tasks.stats(doc, fixed())
+    assert st.total == 3
+    assert st.pending == 2
+    assert st.done == 1
+    assert st.projects.len() == 2
+    assert st.project_names[0] == "Alpha" && st.projects[0].total == 2 && st.projects[0].done == 1 && st.projects[0].pending == 1
+    assert st.project_names[1] == "Beta" && st.projects[1].total == 1 && st.projects[1].done == 0 && st.projects[1].pending == 1
+    assert st.tags.len() == 2 && st.tags[0].name == "backend" && st.tags[0].count == 2
+    let parsed = sheaf.tasks.parse(doc, fixed())
+    let mask = sheaf.tasks.filter_by_tags(parsed, ["frontend"])
+    assert mask == [true, false, true, false, false]
+    let all = sheaf.tasks.filter_by_tags(parsed, [])
+    assert all == [true, true, true, true, true]
+}
+
+test "Tab completion rules and two-step timestamp filling" {
+    let t = "  ☐ Ship it t"
+    assert tab(t, t.len()) == edit("  ☐ Ship it @today", "  ☐ Ship it @today".len())
+    let c = "  ☐ Fix bug c"
+    assert tab(c, c.len()) == edit("  ☐ Fix bug @critical", "  ☐ Fix bug @critical".len())
+    let h = "  ☐ Review h"
+    assert tab(h, h.len()) == edit("  ☐ Review @high", "  ☐ Review @high".len())
+    let l = "  ☐ Polish l"
+    assert tab(l, l.len()) == edit("  ☐ Polish @low", "  ☐ Polish @low".len())
+    let cat = "  ☐ Feed cat"
+    assert tab(cat, cat.len()) is .None
+    let sep = "  --"
+    assert tab(sep, sep.len()) == edit("  ${sheaf.tasks.SECTION_SEPARATOR}", 2 + sheaf.tasks.SECTION_SEPARATOR.len())
+
+    let d = "  ☐ Release d"
+    let .Some(d1) = tab(d, d.len()) else { assert false; return }
+    assert d1.content == "  ☐ Release @due()" && d1.caret == "  ☐ Release @due(".len()
+    let .Some(d2) = tab(d1.content, d1.caret) else { assert false; return }
+    assert d2.content == "  ☐ Release @due(2026-12-07)" && d2.caret == d2.content.len()
+
+    let rel = "  ☐ Release @due(+3)"
+    assert tab(rel, rel.len() - 1) == edit("  ☐ Release @due(2026-12-10)", "  ☐ Release @due(2026-12-10)".len())
+
+    let s = "  ☐ Work s"
+    let .Some(s1) = tab(s, s.len()) else { assert false; return }
+    assert s1.content == "  ☐ Work @started()" && s1.caret == "  ☐ Work @started(".len()
+    let .Some(s2) = tab(s1.content, s1.caret) else { assert false; return }
+    assert s2.content == "  ☐ Work @started(2026-12-07 14:30)" && s2.caret == s2.content.len()
+
+    let cr = "  ☐ Work cr"
+    let .Some(cr1) = tab(cr, cr.len()) else { assert false; return }
+    assert cr1.content == "  ☐ Work @created()"
+    let .Some(cr2) = tab(cr1.content, cr1.caret) else { assert false; return }
+    assert cr2.content == "  ☐ Work @created(2026-12-07 14:30)"
+
+    let tg = "  ☐ Work tg"
+    let .Some(tg1) = tab(tg, tg.len()) else { assert false; return }
+    assert tg1.content == "  ☐ Work @toggle()"
+    let .Some(tg2) = tab(tg1.content, tg1.caret) else { assert false; return }
+    assert tg2.content == "  ☐ Work @toggle(2026-12-07 14:30)"
+
+    let est = "  ☐ Work est"
+    let .Some(est1) = tab(est, est.len()) else { assert false; return }
+    assert est1.content == "  ☐ Work @est()" && est1.caret == "  ☐ Work @est(".len()
+    let .Some(est2) = tab(est1.content, est1.caret) else { assert false; return }
+    assert est2.content == est1.content && est2.caret == est1.caret + 1
+
+    let elsewhere = "  ☐ A @due(+1)\n  ☐ B"
+    let .Some(x) = tab(elsewhere, elsewhere.len()) else { assert false; return }
+    assert x.content == "  ☐ A @due(2026-12-08)\n  ☐ B"
+}
+
+test "@lasted and @wasted durations from @started and @toggle" {
+    let started = "Work:\n  ☐ Build feature @started(2026-12-07 12:00)"
+    let done = sheaf.tasks.toggle_done(started, 1, opts())
+    assert done == "Work:\n  ✔ Build feature @started(2026-12-07 12:00) @done(2026-12-07 14:30) @lasted(2h30m)"
+    let toggled = "Work:\n  ☐ Build feature @started(2026-12-07 12:00) @toggle(2026-12-07 13:00) @toggle(2026-12-07 14:00)"
+    assert sheaf.tasks.toggle_done(toggled, 1, opts()).contains("@lasted(1h30m)")
+    let cancelled = sheaf.tasks.toggle_cancelled(started, 1, opts())
+    assert cancelled == "Work:\n  ✘ Build feature @started(2026-12-07 12:00) @cancelled(2026-12-07 14:30) @wasted(2h30m)"
+    let reset = sheaf.tasks.toggle_done(done, 1, opts())
+    assert reset == "Work:\n  ☐ Build feature @started(2026-12-07 12:00)"
+}
+
+test "tags and URLs" {
+    let tags = sheaf.tasks.extract_tags("@a x@b @Due( +3 ) @c(")
+    assert tags.len() == 3
+    assert tags[0].name == "a" && tags[0].value is .None
+    assert tags[1].name == "due" && tags[1].value == .Some("+3") && tags[1].raw == "@Due( +3 )"
+    assert tags[2].name == "c" && tags[2].raw == "@c"
+    let urls = sheaf.tasks.extract_urls("see (https://a.b/c) and http://x.y>z")
+    assert urls.len() == 2 && urls[0] == "https://a.b/c" && urls[1] == "http://x.y"
+}

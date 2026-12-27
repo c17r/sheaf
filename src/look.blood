@@ -1,0 +1,515 @@
+/// The look of the native window: the TypeScript build's CSS palette (dark and light), its type
+/// scale, and the interned styles every view draws with.
+namespace sheaf.app
+
+/// Extra font faces registered on the window (see `sheaf.main`).
+pub const FACE_MONO_BOLD: u8 = 16u8
+pub const FACE_ITALIC: u8 = 17u8
+pub const FACE_MATH_IT: u8 = 18u8
+pub const FACE_MATH: u8 = 19u8
+pub const FACE_MATH_SYM: u8 = 20u8
+pub const FACE_CODE: u8 = 21u8
+pub const FACE_CODE_ITALIC: u8 = 22u8
+
+/// `(face, spec, weight)` for each extra face; a spec with a slash is a font file.
+/// The code face of the old `--font-mono` stack: JetBrains Mono when installed, else Menlo.
+pub fn code_family() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dirs = [std.path.join(home, "Library/Fonts"), "/Library/Fonts"]
+    for d in dirs {
+        if (std.sys.Fs.exists(std.path.join(d.clone(), "JetBrainsMono[wght].ttf")) ?? false) || (std.sys.Fs.exists(std.path.join(d.clone(), "JetBrainsMono-Regular.ttf")) ?? false) {
+            return "JetBrains Mono"
+        }
+    }
+    "Menlo"
+}
+
+pub fn extra_fonts() -> Vec<(u8, str, u8)> needs { std.sys.Fs, std.sys.Env } {
+    let fam = code_family()
+    let it = if fam == "Menlo" { "Menlo-Italic" } else { "JetBrainsMono-Italic" }
+    [
+        (FACE_CODE, fam.clone(), 0u8)
+        (FACE_CODE_ITALIC, it, 0u8)
+        (FACE_MONO_BOLD, fam, 3u8)
+        (FACE_ITALIC, ".SFNS-RegularItalic", 0u8)
+        (FACE_MATH_IT, "/System/Library/Fonts/Supplemental/STIXTwoText-Italic.ttf", 0u8)
+        (FACE_MATH, "/System/Library/Fonts/Supplemental/STIXTwoText.ttf", 0u8)
+        (FACE_MATH_SYM, "/System/Library/Fonts/Supplemental/STIXTwoMath.otf", 0u8)
+    ]
+}
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+pub fn rgba(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+/// CSS custom properties of `index.css`, plus the code editor themes (One Dark / GitHub Light).
+@derive(Copy)
+pub struct Pal {
+    dark: bool
+    sidebar: ui.Color
+    list: ui.Color
+    editor: ui.Color
+    surface: ui.Color
+    subtle: ui.Color
+    hover: ui.Color
+    active: ui.Color
+    cellhdr: ui.Color
+    border: ui.Color
+    strong: ui.Color
+    text: ui.Color
+    text2: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    accent: ui.Color
+    accent_hover: ui.Color
+    accent_soft: ui.Color
+    accent_text: ui.Color
+    danger: ui.Color
+    danger_soft: ui.Color
+    success: ui.Color
+    success_soft: ui.Color
+    warning: ui.Color
+    warning_soft: ui.Color
+    critical: ui.Color
+    critical_soft: ui.Color
+    purple: ui.Color
+    purple_soft: ui.Color
+    today_bg: ui.Color
+    today_fg: ui.Color
+    meta_bg: ui.Color
+    meta_fg: ui.Color
+    pill_on: ui.Color
+    backdrop: ui.Color
+    star: ui.Color
+    emerald: ui.Color
+    // Code editor theme.
+    code_bg: ui.Color
+    code_fg: ui.Color
+    gutter_bg: ui.Color
+    gutter_fg: ui.Color
+    kw: ui.Color
+    st: ui.Color
+    num: ui.Color
+    com: ui.Color
+    func: ui.Color
+    ty: ui.Color
+    prop: ui.Color
+    heading: ui.Color
+    mark: ui.Color
+}
+
+/// The palette of `index.css`. The renderer blends in linear light, the browser blended in
+/// sRGB, so each translucent colour carries the alpha that reproduces the browser's mix over
+/// the theme's usual background (list/surface dark, white light) rather than the CSS alpha.
+pub fn pal(dark: bool) -> Pal {
+    if dark {
+        Pal {
+            dark: true
+            sidebar: rgb(0x14171fu32), list: rgb(0x191d27u32), editor: rgb(0x11141bu32), surface: rgb(0x1d222eu32)
+            subtle: rgb(0x232938u32), hover: rgb(0x262d3du32), active: rgb(0x1e325cu32), cellhdr: rgb(0x171b24u32)
+            border: rgb(0x272e3fu32), strong: rgb(0x374157u32)
+            text: rgb(0xf1f5f9u32), text2: rgb(0xcbd5e1u32), muted: rgb(0x94a3b8u32), faint: rgb(0x64748bu32)
+            accent: rgb(0x3b82f6u32), accent_hover: rgb(0x60a5fau32), accent_soft: rgba(0x3b82f6u32, 0.053), accent_text: rgb(0x93c5fdu32)
+            danger: rgb(0xf87171u32), danger_soft: rgba(0xf87171u32, 0.036)
+            success: rgb(0x4ade80u32), success_soft: rgba(0x4ade80u32, 0.042)
+            warning: rgb(0xfbbf24u32), warning_soft: rgba(0xfbbf24u32, 0.035)
+            critical: rgb(0xfb7185u32), critical_soft: rgba(0xe11d48u32, 0.042)
+            purple: rgb(0xa78bfau32), purple_soft: rgba(0x7c3aedu32, 0.045)
+            today_bg: rgba(0xfacc15u32, 0.068), today_fg: rgb(0xfde047u32)
+            meta_bg: rgba(0x38bdf8u32, 0.05), meta_fg: rgb(0x7dd3fcu32)
+            pill_on: rgba(0x2563ebu32, 0.063)
+            backdrop: rgba(0x0f172au32, 0.56)
+            star: rgb(0xf59e0bu32), emerald: rgb(0x10b981u32)
+            code_bg: rgb(0x282c34u32), code_fg: rgb(0xabb2bfu32), gutter_bg: rgb(0x282c34u32), gutter_fg: rgb(0x7d8799u32)
+            kw: rgb(0xc678ddu32), st: rgb(0x98c379u32), num: rgb(0xe5c07bu32), com: rgb(0x7d8799u32)
+            func: rgb(0x61afefu32), ty: rgb(0xe5c07bu32), prop: rgb(0xe06c75u32), heading: rgb(0xe06c75u32), mark: rgb(0x98c379u32)
+        }
+    } else {
+        Pal {
+            dark: false
+            sidebar: rgb(0xf2f4f8u32), list: rgb(0xf9fafcu32), editor: rgb(0xffffffu32), surface: rgb(0xffffffu32)
+            subtle: rgb(0xeef1f6u32), hover: rgb(0xe6eaf2u32), active: rgb(0xdce8ffu32), cellhdr: rgb(0xf8fafcu32)
+            border: rgb(0xe2e6eeu32), strong: rgb(0xcdd4e0u32)
+            text: rgb(0x111827u32), text2: rgb(0x4b5563u32), muted: rgb(0x6b7280u32), faint: rgb(0x9ca3afu32)
+            accent: rgb(0x2563ebu32), accent_hover: rgb(0x1d4ed8u32), accent_soft: rgb(0xeff6ffu32), accent_text: rgb(0x1d4ed8u32)
+            danger: rgb(0xdc2626u32), danger_soft: rgba(0xdc2626u32, 0.184)
+            success: rgb(0x16a34au32), success_soft: rgba(0x16a34au32, 0.173)
+            warning: rgb(0xd97706u32), warning_soft: rgba(0xd97706u32, 0.214)
+            critical: rgb(0xe11d48u32), critical_soft: rgba(0xe11d48u32, 0.276)
+            purple: rgb(0x7c3aedu32), purple_soft: rgba(0x7c3aedu32, 0.221)
+            today_bg: rgb(0xfef08au32), today_fg: rgb(0x854d0eu32)
+            meta_bg: rgba(0x0ea5e9u32, 0.249), meta_fg: rgb(0x0284c7u32)
+            pill_on: rgba(0x2563ebu32, 0.296)
+            backdrop: rgba(0x0f172au32, 0.76)
+            star: rgb(0xf59e0bu32), emerald: rgb(0x10b981u32)
+            code_bg: rgb(0xf8fafcu32), code_fg: rgb(0x1e293bu32), gutter_bg: rgb(0xf1f5f9u32), gutter_fg: rgb(0x94a3b8u32)
+            kw: rgb(0xcf222eu32), st: rgb(0x0a3069u32), num: rgb(0x0550aeu32), com: rgb(0x6e7781u32)
+            func: rgb(0x8250dfu32), ty: rgb(0x953800u32), prop: rgb(0x1e293bu32), heading: rgb(0x0550aeu32), mark: rgb(0x116329u32)
+        }
+    }
+}
+
+pub fn sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+pub fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+pub fn semi(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+pub fn bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_BOLD) }
+pub fn mono(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_CODE) }
+pub fn mono_italic(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_CODE_ITALIC) }
+pub fn mono_bold(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_MONO_BOLD) }
+pub fn italic(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_ITALIC) }
+
+/// Interned styles for one frame (`StyleId`s are frame-scoped).
+@derive(Copy)
+pub struct St {
+    p: Pal
+    prose: f32
+    code: f32
+    // Containers.
+    sidebar: ui.StyleId
+    list: ui.StyleId
+    editor: ui.StyleId
+    surface: ui.StyleId
+    rule: ui.StyleId
+    divider_lit: ui.StyleId
+    rule_strong: ui.StyleId
+    // Sidebar.
+    lib_name: ui.StyleId
+    section: ui.StyleId
+    item: ui.StyleId
+    item_on: ui.StyleId
+    item_text: ui.StyleId
+    item_text_on: ui.StyleId
+    pill: ui.StyleId
+    pill_on: ui.StyleId
+    footer: ui.StyleId
+    logo: ui.StyleId
+    // Generic controls.
+    icon_btn: ui.StyleId
+    icon_btn_on: ui.StyleId
+    btn: ui.StyleId
+    btn_sm: ui.StyleId
+    btn_primary: ui.StyleId
+    btn_danger: ui.StyleId
+    btn_text: ui.StyleId
+    btn_text_sm: ui.StyleId
+    btn_text_primary: ui.StyleId
+    btn_text_danger: ui.StyleId
+    field: ui.StyleId
+    input: ui.StyleId
+    select: ui.StyleId
+    select_text: ui.StyleId
+    seg: ui.StyleId
+    seg_btn: ui.StyleId
+    seg_btn_on: ui.StyleId
+    seg_text: ui.StyleId
+    seg_text_on: ui.StyleId
+    // Text.
+    t11_faint: ui.StyleId
+    t11_muted: ui.StyleId
+    t115_muted: ui.StyleId
+    t12: ui.StyleId
+    t12_muted: ui.StyleId
+    t12_2: ui.StyleId
+    t125: ui.StyleId
+    t13: ui.StyleId
+    t13_2: ui.StyleId
+    t13_muted: ui.StyleId
+    t14_bold: ui.StyleId
+    label: ui.StyleId
+    link: ui.StyleId
+    // Page list.
+    card: ui.StyleId
+    card_on: ui.StyleId
+    card_title: ui.StyleId
+    card_excerpt: ui.StyleId
+    card_meta: ui.StyleId
+    badge: ui.StyleId
+    badge_todo: ui.StyleId
+    badge_code: ui.StyleId
+    badge_text: ui.StyleId
+    badge_text_todo: ui.StyleId
+    badge_text_code: ui.StyleId
+    chip: ui.StyleId
+    chip_text: ui.StyleId
+    // Editor.
+    toolbar: ui.StyleId
+    sticky: ui.StyleId
+    title_field: ui.StyleId
+    tag_pill: ui.StyleId
+    tag_pill_text: ui.StyleId
+    tag_input: ui.StyleId
+    shared_row: ui.StyleId
+    specific_row: ui.StyleId
+    help_strip: ui.StyleId
+    cell: ui.StyleId
+    cell_code: ui.StyleId
+    line_field: ui.StyleId
+    rich_field: ui.StyleId
+    add_bar: ui.StyleId
+    banner: ui.StyleId
+    // Preview.
+    prose_text: ui.StyleId
+    prose_bold: ui.StyleId
+    prose_italic: ui.StyleId
+    prose_muted: ui.StyleId
+    prose_link: ui.StyleId
+    prose_code: ui.StyleId
+    h1: ui.StyleId
+    h2: ui.StyleId
+    h3: ui.StyleId
+    pre: ui.StyleId
+    quote: ui.StyleId
+    th: ui.StyleId
+    td: ui.StyleId
+    code_box: ui.StyleId
+    code_head: ui.StyleId
+    // To Do.
+    todo_box: ui.StyleId
+    todo_bar: ui.StyleId
+    todo_tagbar: ui.StyleId
+    todo_filter: ui.StyleId
+    todo_filter_on: ui.StyleId
+    todo_filter_text: ui.StyleId
+    todo_filter_text_on: ui.StyleId
+    todo_row: ui.StyleId
+    todo_project: ui.StyleId
+    todo_stat: ui.StyleId
+    // Tasks view.
+    task_card: ui.StyleId
+    // Overlays.
+    menu: ui.StyleId
+    menu_item: ui.StyleId
+    menu_text: ui.StyleId
+    menu_danger: ui.StyleId
+    backdrop: ui.StyleId
+    scrim: ui.StyleId
+    modal: ui.StyleId
+    modal_title: ui.StyleId
+    toast: ui.StyleId
+    toast_text: ui.StyleId
+}
+
+/// The text style for `font` in `color`.
+pub fn ts(mut v: ui.View<Msg>, font: ui.Font, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font, color: .Some(color) })
+}
+
+/// A rounded box filled with `bg`.
+pub fn boxed(mut v: ui.View<Msg>, bg: ui.Color, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg), radius })
+}
+
+pub fn styles(mut v: ui.View<Msg>, s: State) -> St {
+    let p = pal(s.dark)
+    let prose = s.settings.font_size.to_f32()
+    let code = s.settings.code_font_size.to_f32()
+    let hover = ui.Style { radius: 5.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.hover) }
+    St {
+        p, prose, code
+        sidebar: v.style(ui.Style { bg: .Some(p.sidebar) })
+        list: v.style(ui.Style { bg: .Some(p.list) })
+        editor: v.style(ui.Style { bg: .Some(p.editor) })
+        surface: v.style(ui.Style { bg: .Some(p.surface) })
+        rule: v.style(ui.Style { bg: .Some(p.border) })
+        divider_lit: v.style(ui.Style { bg: .Some(p.accent) })
+        rule_strong: v.style(ui.Style { bg: .Some(p.strong) })
+        lib_name: ts(mut v, bold(13.0), p.text)
+        section: ts(mut v, bold(10.5), p.muted)
+        item: v.style(hover)
+        item_on: v.style(ui.Style { radius: 5.0, bg: .Some(p.active) })
+        item_text: ts(mut v, sans(13.0), p.text2)
+        item_text_on: ts(mut v, semi(13.0), p.accent_text)
+        pill: v.style(ui.Style { bg: .Some(p.subtle), radius: 999.0, color: .Some(p.muted), font: sans(11.0), pad: ui.Insets.xy(6.0, 1.0) })
+        pill_on: v.style(ui.Style { bg: .Some(p.pill_on), radius: 999.0, color: .Some(p.accent_text), font: sans(11.0), pad: ui.Insets.xy(6.0, 1.0) })
+        footer: ts(mut v, sans(11.0), p.faint)
+        logo: v.style(ui.Style { radius: 6.0, gradient: .Some(ui.Gradient { from: rgb(0x2563ebu32), to: rgb(0x1d4ed8u32), vertical: true }) })
+        icon_btn: v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.hover), color: .Some(p.muted), hover_color: .Some(p.text) })
+        icon_btn_on: v.style(ui.Style { radius: 5.0, bg: .Some(p.accent_soft), color: .Some(p.accent) })
+        btn: v.style(ui.Style { radius: 5.0, bg: .Some(p.surface), hover_bg: .Some(p.hover), border_w: 1.0, border: .Some(p.strong) })
+        btn_sm: v.style(ui.Style { radius: 5.0, bg: .Some(p.surface), hover_bg: .Some(p.hover), border_w: 1.0, border: .Some(p.strong) })
+        btn_primary: v.style(ui.Style { radius: 5.0, bg: .Some(p.accent), hover_bg: .Some(p.accent_hover), border_w: 1.0, border: .Some(p.accent) })
+        btn_danger: v.style(ui.Style { radius: 5.0, bg: .Some(p.danger_soft), hover_bg: .Some(p.danger_soft.with_alpha(0.3)), border_w: 1.0, border: .Some(p.danger.with_alpha(0.35)) })
+        btn_text: ts(mut v, medium(12.5), p.text)
+        btn_text_sm: ts(mut v, medium(12.0), p.text)
+        btn_text_primary: ts(mut v, semi(12.0), rgb(0xffffffu32))
+        btn_text_danger: ts(mut v, medium(12.0), p.danger)
+        field: v.style(ui.Style { color: .Some(p.text), font: sans(12.5), caret_ink: .Some(p.accent) })
+        input: v.style(ui.Style { radius: 5.0, bg: .Some(p.editor), border_w: 1.0, border: .Some(p.strong), color: .Some(p.text), font: sans(13.0), caret_ink: .Some(p.accent), pad: field_pad(34.0, 13.0, 10.0, 10.0) })
+        select: v.style(ui.Style { radius: 5.0, bg: .Some(p.subtle), hover_bg: .Some(p.hover), border_w: 1.0, border: .Some(p.border) })
+        select_text: ts(mut v, medium(12.0), p.text)
+        seg: v.style(ui.Style { radius: 5.0, bg: .Some(p.subtle), border_w: 1.0, border: .Some(p.border) })
+        seg_btn: v.style(ui.Style { radius: 4.0, hover_color: .Some(p.text), color: .Some(p.muted) })
+        seg_btn_on: v.style(ui.Style { radius: 4.0, bg: .Some(p.surface), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.25, color: .Some(p.text) })
+        seg_text: ts(mut v, sans(12.0), p.muted)
+        seg_text_on: ts(mut v, semi(12.0), p.text)
+        t11_faint: ts(mut v, sans(11.0), p.faint)
+        t11_muted: ts(mut v, sans(11.0), p.muted)
+        t115_muted: ts(mut v, sans(11.5), p.muted)
+        t12: ts(mut v, sans(12.0), p.text)
+        t12_muted: ts(mut v, sans(12.0), p.muted)
+        t12_2: ts(mut v, sans(12.0), p.text2)
+        t125: ts(mut v, sans(12.5), p.text)
+        t13: ts(mut v, sans(13.0), p.text)
+        t13_2: ts(mut v, sans(13.0), p.text2)
+        t13_muted: ts(mut v, sans(13.0), p.muted)
+        t14_bold: ts(mut v, bold(14.0), p.text)
+        label: ts(mut v, semi(12.0), p.text2)
+        link: ts(mut v, medium(12.5), p.accent)
+        card: v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.hover.with_alpha(0.6)), border_w: 1.0, border: .Some(ui.Color.clear()) })
+        card_on: v.style(ui.Style { radius: 8.0, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.accent), shadow_blur: 6.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
+        card_title: ts(mut v, semi(13.5), p.text)
+        card_excerpt: ts(mut v, sans(12.0), p.muted)
+        card_meta: ts(mut v, sans(11.0), p.faint)
+        badge: v.style(ui.Style { radius: 4.0, bg: .Some(p.subtle) })
+        badge_todo: v.style(ui.Style { radius: 4.0, bg: .Some(p.accent_soft) })
+        badge_code: v.style(ui.Style { radius: 4.0, bg: .Some(p.purple.with_alpha(0.12)) })
+        badge_text: ts(mut v, bold(9.5), p.text2)
+        badge_text_todo: ts(mut v, bold(9.5), p.accent_text)
+        badge_text_code: ts(mut v, bold(9.5), p.purple)
+        chip: v.style(ui.Style { radius: 999.0, bg: .Some(p.accent_soft) })
+        chip_text: ts(mut v, sans(10.5), p.accent_text)
+        toolbar: v.style(ui.Style { bg: .Some(p.surface) })
+        sticky: v.style(ui.Style { bg: .Some(p.surface), shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.18 })
+        title_field: v.style(ui.Style { bg: .Some(p.surface), color: .Some(p.text), font: bold(26.0), caret_ink: .Some(p.accent), pad: field_pad(32.0, 26.0, 0.0, 0.0) })
+        tag_pill: v.style(ui.Style { radius: 999.0, bg: .Some(p.accent_soft) })
+        tag_pill_text: ts(mut v, medium(12.0), p.accent_text)
+        tag_input: v.style(ui.Style { color: .Some(p.text), font: sans(12.0), caret_ink: .Some(p.accent) })
+        shared_row: v.style(ui.Style { bg: .Some(p.cellhdr) })
+        specific_row: v.style(ui.Style { bg: .Some(p.list) })
+        help_strip: v.style(ui.Style { bg: .Some(p.accent_soft) })
+        cell: v.style(ui.Style { radius: 8.0, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), clip_children: true })
+        cell_code: v.style(ui.Style { bg: .Some(p.code_bg) })
+        line_field: v.style(ui.Style { color: .Some(p.code_fg), font: mono(code), caret_ink: .Some(p.accent) })
+        rich_field: v.style(ui.Style { color: .Some(p.text), font: sans(prose), caret_ink: .Some(p.accent) })
+        add_bar: v.style(ui.Style { radius: 8.0, bg: .Some(p.list) })
+        banner: v.style(ui.Style { bg: .Some(p.danger_soft) })
+        prose_text: ts(mut v, sans(prose), p.text)
+        prose_bold: ts(mut v, bold(prose), p.text)
+        prose_italic: ts(mut v, italic(prose), p.text)
+        prose_muted: ts(mut v, sans(prose), p.text2)
+        prose_link: ts(mut v, medium(prose), p.accent)
+        prose_code: v.style(ui.Style { radius: 4.0, bg: .Some(p.subtle), font: mono(prose * 0.88), color: .Some(p.text) })
+        h1: ts(mut v, bold(prose * 1.75), p.text)
+        h2: ts(mut v, bold(prose * 1.38), p.text)
+        h3: ts(mut v, bold(prose * 1.15), p.text)
+        pre: v.style(ui.Style { radius: 8.0, bg: .Some(if s.dark { rgb(0x1e2430u32) } else { p.subtle }), border_w: 1.0, border: .Some(p.border) })
+        quote: v.style(ui.Style { radii: .Some(ui.CornerRadii { tl: 0.0, tr: 6.0, br: 6.0, bl: 0.0 }), bg: .Some(p.list) })
+        th: v.style(ui.Style { bg: .Some(p.subtle), border_w: 1.0, border: .Some(p.strong) })
+        td: v.style(ui.Style { border_w: 1.0, border: .Some(p.strong) })
+        code_box: v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.code_bg), clip_children: true })
+        code_head: v.style(ui.Style { bg: .Some(p.cellhdr) })
+        todo_box: v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.surface), clip_children: true })
+        todo_bar: v.style(ui.Style { bg: .Some(p.list) })
+        todo_tagbar: v.style(ui.Style { bg: .Some(p.cellhdr) })
+        todo_filter: v.style(ui.Style { radius: 999.0, bg: .Some(p.surface), hover_bg: .Some(p.hover), border_w: 1.0, border: .Some(p.border) })
+        todo_filter_on: v.style(ui.Style { radius: 999.0, bg: .Some(p.accent), border_w: 1.0, border: .Some(p.accent) })
+        todo_filter_text: ts(mut v, mono(11.0), p.text2)
+        todo_filter_text_on: ts(mut v, mono(11.0), rgb(0xffffffu32))
+        todo_row: v.style(ui.Style { radius: 4.0, hover_bg: .Some(p.subtle) })
+        todo_project: v.style(ui.Style { radius: 4.0, hover_bg: .Some(p.subtle) })
+        todo_stat: v.style(ui.Style { radius: 999.0, bg: .Some(p.subtle) })
+        task_card: v.style(ui.Style { radius: 8.0, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), hover_border: .Some(p.accent) })
+        menu: v.style(ui.Style { radius: 8.0, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.strong), shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.35, overlay: true, blocks_input: false })
+        menu_item: v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.hover) })
+        menu_text: ts(mut v, sans(12.5), p.text)
+        menu_danger: ts(mut v, sans(12.5), p.danger)
+        backdrop: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+        scrim: v.style(ui.Style { overlay: true, bg: .Some(p.backdrop), frost: 0.6 })
+        modal: v.style(ui.Style { radius: 12.0, bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.45, overlay: true, clip_children: true })
+        modal_title: ts(mut v, bold(15.0), p.text)
+        toast: v.style(ui.Style { radius: 8.0, bg: .Some(p.text), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.3, overlay: true, blocks_input: false })
+        toast_text: ts(mut v, medium(12.5), p.editor)
+    }
+}
+
+// ---------------------------------------------------------------- small building blocks
+
+/// An SF Symbol `name` in a `box_pt` square, tinted `color`.
+pub fn icon(mut v: ui.View<Msg>, key: str, name: str, box_pt: f32, color: ui.Color) {
+    v.icon(key, name, ui.Size { w: box_pt, h: box_pt }, ui.IconSpec { pt_size: box_pt * 0.86, tint: .Color { color } })
+}
+
+/// A 1-point horizontal rule.
+pub fn hrule(mut v: ui.View<Msg>, key: str, style: ui.StyleId) {
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0), style }) { mut _v => }
+}
+
+/// A 1-point vertical rule.
+pub fn vrule(mut v: ui.View<Msg>, key: str, style: ui.StyleId) {
+    v.col(key, ui.Box { w: ui.Sizing.fixed(1.0), h: .Fill, style }) { mut _v => }
+}
+
+/// A fixed gap.
+pub fn gap(mut v: ui.View<Msg>, key: str, w: f32, h: f32) {
+    v.spacer(key, ui.Sizing.fixed(w), ui.Sizing.fixed(h))
+}
+
+/// A square icon button (`.icon-btn`): 26 points, 15-point glyph.
+pub fn icon_btn(mut v: ui.View<Msg>, key: str, name: str, st: St, on: bool, move msg: Msg) {
+    let color = if on { st.p.accent } else { st.p.muted }
+    v.row(key, ui.Box { w: ui.Sizing.fixed(28.0), h: ui.Sizing.fixed(28.0), align: .Center, justify: .Center, style: if on { st.icon_btn_on } else { st.icon_btn } }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "i", name, 16.0, color)
+    }
+}
+
+/// A small icon button with a label (`.icon-btn` holding an icon and a span).
+pub fn icon_label_btn(mut v: ui.View<Msg>, key: str, name: str, label: str, st: St, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(26.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: st.icon_btn }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "i", name, 13.0, st.p.text2)
+        v.text("l", label, st.t12_2)
+    }
+}
+
+/// `.btn` (`sm` for `.btn-sm`) with an optional leading icon.
+pub fn button(mut v: ui.View<Msg>, key: str, icon_name: str, label: str, kind: u8, sm: bool, st: St, move msg: Msg) {
+    let (style, text, ink) = match kind {
+        1u8 => (st.btn_primary, st.btn_text_primary, rgb(0xffffffu32))
+        2u8 => (st.btn_danger, st.btn_text_danger, st.p.danger)
+        _ => (if sm { st.btn_sm } else { st.btn }, if sm { st.btn_text_sm } else { st.btn_text }, st.p.text2)
+    }
+    let h = if sm { 26.0 } else { 30.0 }
+    v.row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(h), gap: 5.0, align: .Center, pad: ui.Insets.xy(if sm { 9.0 } else { 12.0 }, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        if !icon_name.is_empty() { icon(mut v, "i", icon_name, 13.0, ink) }
+        v.text("l", label, text)
+    }
+}
+
+/// A `<select>`-looking button: label and a chevron; it opens `msg`'s menu.
+pub fn select_btn(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: f32, st: St, move msg: Msg) {
+    v.row(key, ui.Box { w, h: ui.Sizing.fixed(h), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st.select }) { mut v =>
+        v.on_click(move msg)
+        v.text("l", label, st.select_text)
+        v.space()
+        icon(mut v, "c", "chevron.down", 11.0, st.p.text2)
+    }
+}
+
+/// A rounded tag chip (`label` on `style`).
+pub fn chip(mut v: ui.View<Msg>, key: str, label: str, style: ui.StyleId, text: ui.StyleId, padx: f32, h: f32) {
+    v.row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(h), align: .Center, pad: ui.Insets.xy(padx, 0.0), style }) { mut v =>
+        v.text("t", label, text)
+    }
+}
+
+/// Field insets that centre one line of `size`-point text in a field `h` points tall.
+/// A field's ink: Chrome's default `::placeholder` grey while it is empty (the placeholder
+/// is drawn in the field's own colour), its text colour once typed in.
+pub fn ph_ink(empty: bool, normal: ui.Color) -> ui.Color { if empty { rgb(0x757575u32) } else { normal } }
+
+/// `.form-input`, with the placeholder ink while `empty`.
+pub fn input_style(mut v: ui.View<Msg>, p: Pal, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { radius: 5.0, bg: .Some(p.editor), border_w: 1.0, border: .Some(p.strong), color: .Some(ph_ink(empty, p.text)), font: sans(13.0), caret_ink: .Some(p.accent), pad: field_pad(34.0, 13.0, 10.0, 10.0) })
+}
+
+/// `.page-title-input`, whose placeholder is `--text-faint`.
+pub fn title_style(mut v: ui.View<Msg>, p: Pal, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.surface), color: .Some(if empty { p.faint } else { p.text }), font: bold(26.0), caret_ink: .Some(p.accent), pad: field_pad(32.0, 26.0, 0.0, 0.0) })
+}
+
+pub fn field_pad(h: f32, size: f32, left: f32, right: f32) -> ui.Insets {
+    let y = (h - size * 1.25) * 0.5
+    let t = if y > 0.0 { y } else { 0.0 }
+    ui.Insets { left, top: t, right, bottom: t }
+}

@@ -1,0 +1,138 @@
+namespace sheaf.resize_tests
+
+fn send(lib: sheaf.Library, mut app: sheaf.app.State, move m: sheaf.app.Msg) needs { sheaf.Sql, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    sheaf.app.update(lib, mut app, move m, mut ui.Cmds.new())
+}
+
+fn rect(w: ui.Scene<sheaf.app.Msg>, e: sheaf.app.Edge) -> ui.Rect {
+    w.rect_of(sheaf.app.divider_id(e)) ?? ui.Rect { x: -1.0, y: -1.0, w: 0.0, h: 0.0 }
+}
+
+test "pane dividers keep the browser build's limits" {
+    let s = sheaf.app.State {}
+    s.mode = .Edit
+    // The sidebar: 170-440, leaving the workspace 460 points beside the page list.
+    sheaf.app.set_pane(mut s, .Sidebar, 236.0, -200.0, 1320.0, 0.0)
+    assert s.settings.sidebar_width == 170.0
+    sheaf.app.set_pane(mut s, .Sidebar, 236.0, 500.0, 1320.0, 0.0)
+    assert s.settings.sidebar_width == 440.0
+    sheaf.app.set_pane(mut s, .Sidebar, 236.0, 500.0, 1000.0, 0.0)
+    assert s.settings.sidebar_width == 1000.0 - 288.0 - 460.0
+    // In Split the workspace keeps 720 points.
+    s.mode = .Split
+    sheaf.app.set_pane(mut s, .Sidebar, 236.0, 500.0, 1200.0, 0.0)
+    assert s.settings.sidebar_width == 1200.0 - 288.0 - 720.0
+    // The page list: 200-540.
+    s.mode = .Edit
+    s.settings.sidebar_width = 236.0
+    sheaf.app.set_pane(mut s, .PageList, 288.0, -300.0, 1320.0, 0.0)
+    assert s.settings.page_list_width == 200.0
+    sheaf.app.set_pane(mut s, .PageList, 288.0, 400.0, 1600.0, 0.0)
+    assert s.settings.page_list_width == 540.0
+    sheaf.app.set_pane(mut s, .PageList, 288.0, 30.0, 1600.0, 0.0)
+    assert s.settings.page_list_width == 318.0
+    // The split: percent of the body, the editor at least 440 and the preview 280 points.
+    sheaf.app.set_pane(mut s, .Split, 50.0, 100.0, 1320.0, 1000.0)
+    assert s.settings.split_ratio == 60.0
+    sheaf.app.set_pane(mut s, .Split, 50.0, -400.0, 1320.0, 1000.0)
+    assert s.settings.split_ratio == 44.0
+    sheaf.app.set_pane(mut s, .Split, 50.0, 400.0, 1320.0, 1000.0)
+    assert s.settings.split_ratio == 72.0
+}
+
+test "pane widths are saved in the TypeScript build's paneLayout" {
+    let s = sheaf.Settings { sidebar_width: 300.0, page_list_width: 250.0, split_ratio: 62.5 }
+    let json = sheaf.settings_json(s)
+    assert std.text.contains(json, "\"sidebarWidth\": 300,\n    \"pageListWidth\": 250,\n    \"splitRatio\": 62.5\n")
+    let back = sheaf.settings_from_json(json)
+    assert back.sidebar_width == 300.0 && back.page_list_width == 250.0 && back.split_ratio == 62.5
+    let ts = sheaf.settings_from_json("{ \"paneLayout\": { \"sidebarWidth\": 900, \"pageListWidth\": 222.4, \"splitRatio\": 10 } }")
+    assert ts.sidebar_width == 440.0 && ts.page_list_width == 222.4 && ts.split_ratio == 25.0
+    let none = sheaf.settings_from_json("{}")
+    assert none.sidebar_width == 236.0 && none.page_list_width == 288.0 && none.split_ratio == 50.0
+}
+
+test "dragging a divider resizes its pane, saves it, and a double-click resets it" {
+    provide { sheaf.Sql, std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            std.sys.Env.Test.set("SHEAF_CONFIG_DIR", "/cfg")
+            let lib = sheaf.Library.open(":memory:", .None, false)?
+            defer lib.close()
+            let _ = lib.create_page(sheaf.NewPage { title: "Plan", cells: [sheaf.NewCell { kind: .Markdown, content: "# Hi" }] })?
+            let app = sheaf.app.State {}
+            sheaf.app.load(lib, mut app, sheaf.Settings {})
+            app.mode = .Split
+
+            let w = ui.Scene.open_in<sheaf.app.Msg>(1, 4096, 1320.0, 820.0)
+            let sh = ui.Window.headless(.Dark)
+            let text = ui.OutlineText {}
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+
+            // Each grab area is 9 points, centred on its rule.
+            let side = rect(w, .Sidebar)
+            assert side.x == 232.0 && side.w == 9.0 && side.h == 820.0
+            let list = rect(w, .PageList)
+            assert list.x == 236.0 + 1.0 + 288.0 - 4.0
+            let split = rect(w, .Split)
+            assert split.y == 47.0 && split.x > list.x
+
+            // Drag the sidebar's divider 40 points right.
+            w.input_with(mut app, .Move { x: 236.0, y: 400.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+            assert w.hovered() == sheaf.app.divider_id(.Sidebar)
+            w.input_with(mut app, .Down { x: 236.0, y: 400.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.drag == .Some(sheaf.app.Edge.Sidebar)
+            w.input_with(mut app, .Move { x: 256.0, y: 400.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            w.input_with(mut app, .Move { x: 276.0, y: 410.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.settings.sidebar_width == 276.0
+            w.input_with(mut app, .Up { x: 276.0, y: 410.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.drag is .None
+            let saved = sheaf.load_settings()
+            assert saved.sidebar_width == 276.0
+
+            // The layout follows: the page list's divider moved with the sidebar.
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+            let moved = rect(w, .PageList)
+            assert moved.x == list.x + 40.0
+
+            // Two clicks in quick succession put it back.
+            w.input_with(mut app, .Down { x: 280.0, y: 300.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            w.input_with(mut app, .Up { x: 280.0, y: 300.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.settings.sidebar_width == 276.0
+            w.input_with(mut app, .Down { x: 280.0, y: 300.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            w.input_with(mut app, .Up { x: 280.0, y: 300.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.settings.sidebar_width == 236.0
+
+            // Keys step a focused divider 16 points; Home resets it.
+            send(lib, mut app, sheaf.app.Msg.ResizeBy { edge: .PageList, dx: 16.0, win_w: 1320.0, body_w: 700.0 })
+            assert app.settings.page_list_width == 304.0
+            send(lib, mut app, sheaf.app.Msg.ResetPane(.PageList))
+            assert app.settings.page_list_width == 288.0
+            assert sheaf.load_settings().page_list_width == 288.0
+
+            // With focus, the arrow keys reach the divider itself.
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+            w.input_with(mut app, .Focus { id: sheaf.app.divider_id(.PageList) }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            w.input_with(mut app, .Key { key: .Right }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.settings.page_list_width == 304.0
+            w.input_with(mut app, .Key { key: .Home }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.settings.page_list_width == 288.0
+
+            // The split's divider moves the editor's share of the body.
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+            let sp = rect(w, .Split)
+            let sx = sp.x + 4.0
+            w.input_with(mut app, .Down { x: sx, y: 400.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            w.input_with(mut app, .Move { x: sx + 79.5, y: 400.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            w.input_with(mut app, .Up { x: sx + 79.5, y: 400.0 }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+            assert app.settings.split_ratio > 59.0 && app.settings.split_ratio < 61.0
+
+            // No dividers with the panes hidden, but the split's stays.
+            app.show_panes = false
+            w.invalidate()
+            let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+            assert w.rect_of(sheaf.app.divider_id(.Sidebar)) is .None
+            assert w.rect_of(sheaf.app.divider_id(.Split)) is .Some(_)
+        }
+    }
+}

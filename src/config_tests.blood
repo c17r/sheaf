@@ -1,0 +1,42 @@
+namespace sheaf.config_tests
+
+test "settings JSON round-trips and reads the TypeScript build's file" {
+    let legacy = """
+        {
+          "theme": "light",
+          "codeTheme": "one-dark",
+          "fontSize": 16,
+          "plainTasksAutoTimestamp": false,
+          "recentLibraries": [
+            { "path": "/Users/me/Desktop/Personal.sheaf", "name": "Personal", "lastOpenedAt": 1796769373031, "exists": true }
+          ],
+          "lastLibraryPath": "/Users/me/Desktop/Personal.sheaf"
+        }
+        """
+    let s = sheaf.settings_from_json(legacy)
+    assert s.theme == sheaf.Theme.Light
+    assert s.code_theme == "auto"
+    assert s.font_size == 16 && s.code_font_size == 13
+    assert !s.auto_timestamp
+    assert s.recent.len() == 1 && s.recent[0].name == "Personal" && s.recent[0].last_opened_at == 1796769373031
+    assert s.last_library == .Some("/Users/me/Desktop/Personal.sheaf")
+    let again = sheaf.settings_from_json(sheaf.settings_json(s))
+    assert again.recent.len() == 1 && again.recent[0].path == s.recent[0].path
+    assert again.theme == sheaf.Theme.Light && !again.auto_timestamp
+    assert sheaf.settings_from_json("not json").font_size == 15
+}
+
+test "recent libraries move to the front and cap at 15" {
+    let s = sheaf.Settings {}
+    for i in 0..20u64 { s.remember("/l$i.sheaf", "L$i", i.to_i64()) }
+    assert s.recent.len() == 15 && s.recent[0].path == "/l19.sheaf"
+    s.remember("/l10.sheaf", "L10", 99)
+    assert s.recent[0].path == "/l10.sheaf" && s.recent.len() == 15
+    assert s.last_library == .Some("/l10.sheaf")
+}
+
+test "library file names" {
+    assert sheaf.library_file_name(" Work ") == "Work.sheaf"
+    assert sheaf.library_file_name("notes.db") == "notes.db"
+    assert sheaf.library_file_name(":memory:") == ":memory:"
+}

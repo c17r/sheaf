@@ -1,0 +1,263 @@
+/// Imports a Quiver `.qvlibrary`, `.qvnotebook` or `.qvnote` folder into the open library.
+namespace sheaf
+
+pub struct ImportResult {
+    books_created: u64 = 0
+    pages_imported: u64 = 0
+    cells_imported: u64 = 0
+    attachments_imported: u64 = 0
+    warnings: Vec<str> = []
+}
+
+@derive(Show)
+pub struct ImportError { message: str }
+
+priv fn read_json(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    // Only well-formed JSON counts.
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    let ok = try { c.skip_value()?; true } catch { std.json.Bad { .. } => false }
+    if ok { .Some(text) } else { .None }
+}
+
+priv fn str_field(src: str, key: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(src))
+    (try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }) ?? ""
+}
+
+/// Quiver stores Unix seconds; values under 1e12 are converted to milliseconds.
+priv fn timestamp_field(src: str, key: str, fallback: i64) -> i64 {
+    let c = std.json.Cursor.new(std.bytes.of_str(src))
+    let v = (try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }) ?? 0.0
+    if v <= 0.0 || v.is_nan() { return fallback }
+    if v < 1.0e12 { (v * 1000.0 + 0.5).to_i64() } else { (v + 0.5).to_i64() }
+}
+
+priv fn base_of(path: str) -> str {
+    let p = std.text.trim_end_matches_slash(path)
+    let slash = std.text.rfind(p, "/") ?? std.u64.MAX
+    if slash == std.u64.MAX { p } else { p[slash + 1..p.len()].clone() }
+}
+
+priv fn std.text.trim_end_matches_slash(p: str) -> str {
+    let e = p.len()
+    while e > 1 && p.byte(e - 1) == '/' { e -= 1 }
+    p[0..e].clone()
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            let h = hex_val(s.byte(i + 1))
+            let l = hex_val(s.byte(i + 2))
+            if h < 16 && l < 16 {
+                out.push_byte(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 255 }
+}
+
+/// Rewrites `quiver-image-url/NAME` and `quiver-file-url/NAME` to `/api/attachments/<id>`.
+priv fn rewrite_resources(content: str, names: [str], urls: [str]) -> str {
+    if names.is_empty() { return content.clone() }
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < content.len() {
+        let pre: u64 = if sheaf.tasks.has_at(content, i, "quiver-image-url/") { 17 } else if sheaf.tasks.has_at(content, i, "quiver-file-url/") { 16 } else { 0 }
+        if pre == 0 { i += 1; continue }
+        let start = i + pre
+        let end = start
+        while end < content.len() {
+            let b = content.byte(end)
+            if sheaf.tasks.is_ws(b) || b == '"' || b == '\'' || b == ')' || b == '<' || b == '>' { break }
+            end += 1
+        }
+        if end == start { i = end; continue }
+        let raw = content[start..end].clone()
+        let decoded = percent_decode(raw)
+        let hit: Option<u64> = .None
+        for k in 0..names.len() {
+            if names[k] == decoded || names[k] == raw { hit = .Some(k); break }
+        }
+        if hit is .Some(k) {
+            out.push(content[copied..i])
+            out.push(urls[k])
+            copied = end
+        }
+        i = end
+    }
+    out.push(content[copied..content.len()])
+    out
+}
+
+priv fn import_note(lib: Library, dir: str, book_id: str, trash: bool, mut r: ImportResult)
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let meta = read_json(std.path.join(dir, "meta.json")) ?? "{}"
+    let .Some(content) = read_json(std.path.join(dir, "content.json")) else {
+        r.warnings.push("Skipped ${base_of(dir)}: missing or unreadable content.json")
+        return
+    }
+    let fallback_title = std.text.replace(base_of(dir), ".qvnote", "")
+    let t1 = std.text.trim(str_field(meta, "title"))
+    let t2 = std.text.trim(str_field(content, "title"))
+    let title = if !t1.is_empty() { t1 } else if !t2.is_empty() { t2 } else { fallback_title }
+    let now = now_ms()
+    let input = NewPage {
+        book_id: .Some(book_id.clone()), title
+        created_at: .Some(timestamp_field(meta, "created_at", now))
+        updated_at: .Some(timestamp_field(meta, "updated_at", now))
+    }
+    try {
+        let mc = std.json.Cursor.new(std.bytes.of_str(meta))
+        if mc.opt_field("tags")? is .Some(arr) {
+            let a = arr
+            if a.kind()? is .Array {
+                while a.next_elem()? is .Some(el) {
+                    if el.kind()? is .Str {
+                        let t = el.as_str()?
+                        if !t.is_empty() { input.tags.push(t) }
+                    }
+                }
+            }
+        }
+        let cc = std.json.Cursor.new(std.bytes.of_str(content))
+        if cc.opt_field("cells")? is .Some(arr2) {
+            let a2 = arr2
+            if a2.kind()? is .Array {
+                while a2.next_elem()? is .Some(el) {
+                    let kind_raw = el.str_or("type", "")?
+                    let kind = CellType.parse(kind_raw)
+                    let diagram = el.str_or("diagramType", "")?
+                    let lang = if kind_raw == "code" { el.str_or("language", "javascript")? } else if kind_raw == "diagram" { if diagram.is_empty() { "mermaid" } else { diagram.clone() } } else { "" }
+                    let meta_json = if diagram.is_empty() { "{}" } else { "{\"quiverDiagramType\":${std.json.encode(diagram)}}" }
+                    input.cells.push(NewCell { kind, content: el.str_or("data", "")?, language: .Some(lang), meta_json })
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => r.warnings.push("${base_of(dir)}: some fields could not be read")
+    }
+    let page = lib.create_page(input)?
+    let pid = page.summary.id.clone()
+
+    let names: Vec<str> = []
+    let urls: Vec<str> = []
+    let res = std.path.join(dir, "resources")
+    if (std.sys.Fs.exists(res) ?? false) {
+        let entries = std.sys.Fs.list(res) catch {
+            std.sys.IoError { .. } => {
+                r.warnings.push("${base_of(dir)}: could not read resources")
+                []
+            }
+        }
+        for e in entries {
+            if !(e.kind == std.sys.FileKind.File) { continue }
+            let bytes = std.sys.Fs.read(std.path.join(res, e.name)) catch {
+                std.sys.IoError { .. } => {
+                    r.warnings.push("${base_of(dir)}: could not read resource ${e.name}")
+                    continue
+                }
+            }
+            let att = lib.create_attachment(.Some(pid.clone()), e.name, mime_for(e.name), bytes)?
+            names.push(e.name.clone())
+            urls.push("/api/attachments/${att.id}")
+            r.attachments_imported += 1
+        }
+    }
+    if !names.is_empty() {
+        for c in page.cells {
+            let next = rewrite_resources(c.content, names, urls)
+            if next != c.content { let _ = lib.update_cell(c.id, CellPatch { content: .Some(next) })? }
+        }
+    }
+    if trash { let _ = lib.trash_page(pid)? }
+    r.pages_imported += 1
+    r.cells_imported += page.cells.len()
+}
+
+priv fn ends_ci(s: str, suffix: str) -> bool { std.text.ascii_lower_str(s).ends_with(suffix) }
+
+priv fn import_notebook(lib: Library, dir: str, mut r: ImportResult)
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let dir_name = base_of(dir)
+    let meta = read_json(std.path.join(dir, "meta.json")) ?? "{}"
+    let named = std.text.trim(str_field(meta, "name"))
+    let raw_name = if named.is_empty() { std.text.trim(std.text.replace(std.text.replace(dir_name, ".qvnotebook", ""), ".QVNOTEBOOK", "")) } else { named }
+    let lower = std.text.ascii_lower_str(dir_name)
+    let uuid = str_field(meta, "uuid")
+    let is_trash = lower == "trash.qvnotebook" || uuid == "Trash"
+    let is_inbox = lower == "inbox.qvnotebook" || uuid == "Inbox"
+    let book_id = if is_trash || is_inbox { lib.inbox_id()? } else {
+        let found: Option<str> = .None
+        for b in lib.books()? {
+            if !b.is_inbox && std.text.lower(b.name) == std.text.lower(raw_name) { found = .Some(b.id.clone()); break }
+        }
+        if found is .Some(id) { id } else {
+            r.books_created += 1
+            lib.create_book(if raw_name.is_empty() { "Imported Book" } else { raw_name }, "", "")?.id
+        }
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => {
+            r.warnings.push("Could not read $dir_name")
+            []
+        }
+    }
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir && ends_ci(e.name, ".qvnote") {
+            import_note(lib, std.path.join(dir, e.name), book_id, is_trash, mut r)?
+        }
+    }
+}
+
+/// Imports from a Quiver folder. Fails `ImportError` when the path is not a folder.
+pub fn import_quiver(lib: Library, source: str) -> ImportResult
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SqlError, ImportError } {
+    let path = std.text.trim_end_matches_slash(source)
+    let st = std.sys.Fs.stat(path) catch { _ => fail ImportError { message: "Path not found: $path" } }
+    if !(st.kind == std.sys.FileKind.Dir) {
+        fail ImportError { message: "Quiver import expects a .qvlibrary, .qvnotebook, or .qvnote folder: $path" }
+    }
+    let r = ImportResult {}
+    if ends_ci(path, ".qvnote") {
+        import_note(lib, path, lib.inbox_id()?, false, mut r)?
+        return r
+    }
+    if ends_ci(path, ".qvnotebook") {
+        import_notebook(lib, path, mut r)?
+        return r
+    }
+    let found = false
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail ImportError { message: "Cannot read folder: $path" } }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for e in entries {
+        if !(e.kind == std.sys.FileKind.Dir) { continue }
+        let child = std.path.join(path, e.name)
+        if ends_ci(e.name, ".qvnotebook") {
+            found = true
+            import_notebook(lib, child, mut r)?
+        } else if ends_ci(e.name, ".qvnote") {
+            found = true
+            import_note(lib, child, lib.inbox_id()?, false, mut r)?
+        }
+    }
+    if !found { r.warnings.push("No .qvnotebook or .qvnote folders found at the selected path.") }
+    r
+}

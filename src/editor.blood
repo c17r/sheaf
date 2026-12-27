@@ -1,0 +1,801 @@
+/// The workspace: toolbar, the sticky page header with its cell controls, the cell editor and
+/// the preview pane.
+namespace sheaf.app
+
+/// The left accent colour of a focused cell (`.cell-card.cell-type-*.focused`).
+priv fn accent_of(k: sheaf.CellType, p: Pal) -> ui.Color {
+    match k {
+        .Todo => rgb(0x10b981u32)
+        .Code => rgb(0x8b5cf6u32)
+        .Latex => rgb(0xf59e0bu32)
+        .Diagram => rgb(0xec4899u32)
+        _ => p.accent
+    }
+}
+
+priv fn placeholder_of(k: sheaf.CellType) -> str {
+    match k {
+        .Code => "// Write code here..."
+        .Markdown => "Write Markdown... Supports GFM, $$LaTeX$$, and [[Page Links]]"
+        .Latex => "\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
+        .Diagram => "flowchart LR"
+        .Todo => "Project:"
+        .Text => "Start writing..."
+    }
+}
+
+priv fn book_name(s: State, id: str) -> str {
+    for b in s.books { if b.id == id { return b.name.clone() } }
+    "Inbox"
+}
+
+pub fn draw_workspace(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    v.col("ws", ui.Box { w: .Fill, h: .Fill, style: st.editor }) { mut v =>
+        let .Some(page) = s.page else {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(40.0) }) { mut v =>
+                v.text("t", "No page selected", ts(mut v, semi(15.0), st.p.text2))
+                gap(mut v, "g", 1.0, 6.0)
+                v.text("s", "Select a page from the list or create a new one.", st.t13_muted)
+                gap(mut v, "g2", 1.0, 14.0)
+                button(mut v, "new", "doc.badge.plus", "New Page", 1u8, false, st, Msg.NewPage)
+            }
+            return
+        }
+        draw_toolbar(s, mut v, page, st)
+        hrule(mut v, "tbr", st.rule)
+        if page.is_trashed {
+            v.row("trashed", ui.Box { w: .Fill, h: ui.Sizing.fixed(42.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: st.banner }) { mut v =>
+                v.text("t", "This page is in the Trash.", ts(mut v, sans(12.5), st.p.danger))
+                v.space()
+                button(mut v, "restore", "arrow.uturn.backward", "Restore", 0u8, true, st, Msg.Restore)
+                gap(mut v, "g", 8.0, 1.0)
+                let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.danger), border_w: 1.0, border: .Some(st.p.danger) })
+                v.row("forever", ui.Box { w: .Hug, h: ui.Sizing.fixed(26.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style }) { mut v =>
+                    v.on_click(Msg.DeleteForever)
+                    v.text("l", "Delete Forever", st.btn_text_primary)
+                }
+            }
+            hrule(mut v, "tr", st.rule)
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.mode != Mode.Preview { draw_editor(s, mut v, page, st, g) }
+            if s.mode == Mode.Split { vrule(mut v, "split", st.rule) }
+            if s.mode != Mode.Edit {
+                v.scroll("pv", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 32.0, top: 24.0, right: 32.0, bottom: 80.0 } }) { mut v =>
+                    v.col("mid", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v => draw_preview(s, mut v, page, st, fmin(820.0, g.pv_w - 64.0)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_toolbar(s: State, mut v: ui.View<Msg>, page: sheaf.PageSummary, st: St) {
+    // With the panes hidden the toolbar starts the window: clear the traffic lights.
+    let left = if s.show_panes { 14.0 } else { BRAND_X }
+    v.row("tb", ui.Box { w: .Fill, h: ui.Sizing.fixed(46.0), gap: 10.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left, top: 0.0, right: 14.0, bottom: 0.0 }, style: st.toolbar }) { mut v =>
+        v.row("l", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            icon_btn(mut v, "panes", "sidebar.left", st, s.show_panes, Msg.TogglePanes)
+            let label = ellipsize(mut v, book_name(s, page.book_id), sans(12.0), 130.0)
+            let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.subtle), hover_bg: .Some(st.p.hover), border_w: 1.0, border: .Some(st.p.border) })
+            v.row("book", ui.Box { w: .Hug, h: ui.Sizing.fixed(24.0), gap: 14.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 }, style }) { mut v =>
+                v.on_click(Msg.OpenMenu(Menu.BookPicker))
+                v.text("l", label, ts(mut v, sans(12.5), st.p.text))
+                icon(mut v, "c", "chevron.down", 11.0, st.p.text)
+            }
+            v.row("fav", ui.Box { w: ui.Sizing.fixed(29.0), h: ui.Sizing.fixed(27.0), align: .Center, justify: .Center, style: st.icon_btn }) { mut v =>
+                v.on_click(Msg.Favorite)
+                icon(mut v, "i", if page.is_favorite { "star.fill" } else { "star" }, 15.0, if page.is_favorite { st.p.star } else { st.p.text2 })
+            }
+        }
+        v.row("seg", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(2.0), style: st.seg }) { mut v =>
+            let modes: [(Mode, str, str); 3] = [(.Edit, "square.and.pencil", "Editor"), (.Split, "rectangle.split.2x1", "Split"), (.Preview, "eye", "Preview")]
+            for k in 0..3 {
+                let (m, glyph, label) = modes[k]
+                let on = s.mode == m
+                v.row("m$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(24.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: if on { st.seg_btn_on } else { st.seg_btn } }) { mut v =>
+                    v.on_click(Msg.SetMode(m))
+                    icon(mut v, "i", glyph, 13.0, if on { st.p.text } else { st.p.text2 })
+                    v.text("l", label, ts(mut v, if on { semi(12.0) } else { medium(12.0) }, if on { st.p.text } else { st.p.text2 }))
+                }
+            }
+        }
+        v.row("r", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            icon_btn(mut v, "present", "display", st, false, Msg.OpenModal(Modal.Presentation))
+            icon_btn(mut v, "link", "link", st, false, Msg.CopyLink)
+            icon_btn(mut v, "export", "arrow.down.to.line", st, s.menu == Menu.Export, Msg.OpenMenu(Menu.Export))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- editor pane
+
+/// The cell editor's text metrics for one cell.
+@derive(Copy)
+priv struct Metrics {
+    size: f32
+    lh: f32
+    cw: f32
+    /// Characters per visual row.
+    cols: u64
+    /// Line-number gutter width; 0 without numbers.
+    gutter: f32
+    /// Left text inset.
+    left: f32
+    mono: bool
+}
+
+priv fn metrics(mut v: ui.View<Msg>, s: State, kind: sheaf.CellType, cell_w: f32, lines: u64, st: St) -> Metrics {
+    let numbers = kind == sheaf.CellType.Code || kind == sheaf.CellType.Diagram
+    match kind {
+        .Text => {
+            let size = st.prose
+            let cw = v.measure_text("abcdefghijklmnopqrstuvwxyz ABCDEFGHIJ", sans(size)) / 37.0
+            let avail = cell_w - 24.0
+            Metrics { size, lh: size * 1.65, cw, cols: fmax(avail / cw, 8.0).to_u64(), gutter: 0.0, left: 12.0, mono: false }
+        }
+        .Todo => {
+            let size = st.code
+            let cw = mono_cw(mut v, size)
+            let avail = cell_w - 24.0
+            Metrics { size, lh: size * 1.65, cw, cols: fmax(avail / cw, 8.0).to_u64(), gutter: 0.0, left: 12.0, mono: true }
+        }
+        _ => {
+            let size = st.code
+            let cw = mono_cw(mut v, size)
+            let gutter = if numbers { v.measure_text("${if lines < 10 { 10 } else { lines }}", mono(size)) + 11.0 } else { 0.0 }
+            let avail = cell_w - gutter - 6.0 - 4.0
+            Metrics { size, lh: size * 1.4, cw, cols: fmax(avail / cw, 8.0).to_u64(), gutter, left: 6.0, mono: true }
+        }
+    }
+}
+
+priv fn draw_editor(s: State, mut v: ui.View<Msg>, page: sheaf.PageSummary, st: St, g: Geo) {
+    let w = if s.mode == Mode.Split { ui.Sizing.fixed(g.ed_w) } else { ui.Sizing.Fill }
+    let (_, block_w) = block_x(g)
+    v.col("ed", ui.Box { w, h: .Fill }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, align: .Center, style: st.sticky }) { mut v =>
+            // `max-width` + `margin: 0 auto` blocks: fixed widths, centred by the parent.
+            v.col("blk", ui.Box { w: ui.Sizing.fixed(fmin(920.0, g.ed_w)), h: .Hug, pad: ui.Insets { left: 28.0, top: 14.0, right: 28.0, bottom: 10.0 } }) { mut v =>
+                v.text_field("title", "Page Title", s.title, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: title_style(mut v, st.p, s.title.value.is_empty()) }) { move ch => Msg.Title(move ch) }
+                gap(mut v, "g", 1.0, 8.0)
+                draw_tag_row(s, mut v, page, st, block_w)
+            }
+            draw_cell_controls(s, mut v, page, st, fmin(920.0, g.ed_w))
+        }
+        hrule(mut v, "hr", st.rule)
+        // Each cell row carries an 18pt gutter either side for the floating grip (`.cell-grip-float`).
+        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, top: 18.0, right: 10.0, bottom: 80.0 } }) { mut v =>
+            // A scroll's content is not cross-aligned: centre it in a full-width column.
+            v.col("mid", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.col("cells", ui.Box { w: ui.Sizing.fixed(fmin(956.0, g.ed_w - 20.0)), h: .Hug, gap: 7.0 }) { mut v =>
+                    for i in 0..s.cells.len() { draw_cell(s, mut v, i, st, block_w) }
+                }
+                draw_add_bar(mut v, s.cells.len(), st, block_w, fmin(956.0, g.ed_w - 20.0))
+            }
+        }
+    }
+}
+
+priv fn draw_tag_row(s: State, mut v: ui.View<Msg>, page: sheaf.PageSummary, st: St, width: f32) {
+    let items: Vec<Flowed> = []
+    for t in page.tags { items.push(Flowed { text: t.clone(), kind: 0, w: v.measure_text("#$t", sans(12.0)) + 16.0 + 15.0 }) }
+    let rows = wrap_items(items, width, 6.0)
+    v.col("tags", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        for r in 0..rows.len() {
+            let row = rows[r]
+            v.row("r$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+                for k in 0..row.len() {
+                    let it = row[k]
+                    if it.kind == 1 { continue }
+                    let tag = it.text.clone()
+                    v.row("p$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(20.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st.tag_pill }) { mut v =>
+                        v.text("t", "#${it.text}", ts(mut v, sans(12.0), st.p.accent_text))
+                        let x = v.style(ui.Style { opacity: 0.7, hover_opacity: .Some(1.0) })
+                        v.row("x", ui.Box { w: ui.Sizing.fixed(11.0), h: ui.Sizing.fixed(11.0), align: .Center, justify: .Center, style: x }) { mut v =>
+                            v.on_click(Msg.RemoveTag(tag.clone()))
+                            icon(mut v, "i", "xmark", 9.0, st.p.accent_text)
+                        }
+                    }
+                }
+            }
+        }
+        tag_input(s, mut v, page, st, width)
+    }
+}
+
+/// The "+ Add tag..." input (the tags row's last child, so its id is `...tags.input`).
+priv fn tag_input(s: State, mut v: ui.View<Msg>, page: sheaf.PageSummary, st: St, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(st.p.surface), color: .Some(ph_ink(s.tag_draft.value.is_empty(), st.p.text)), font: sans(12.0), caret_ink: .Some(st.p.accent), pad: field_pad(20.0, 12.0, 4.0, 4.0) })
+    v.text_field("input", "+ Add tag...", s.tag_draft, ui.FieldSpec { w: ui.Sizing.fixed(fmax(110.0, fmin(260.0, width))), h: ui.Sizing.fixed(20.0), style }) { move ch => Msg.TagDraft(move ch) }
+    v.on_key(.Enter, ui.Mods {}, Msg.CommitTag)
+    if s.tag_draft.value.is_empty() && page.tags.len() > 0 {
+        v.on_key(.Backspace, ui.Mods {}, Msg.RemoveTag(page.tags[page.tags.len() - 1].clone()))
+    }
+}
+
+/// The sticky cell controls: the shared row (type, position, move/insert/duplicate/delete) and
+/// the row of tools for the active cell's type.
+priv fn draw_cell_controls(s: State, mut v: ui.View<Msg>, page: sheaf.PageSummary, st: St, bar_w: f32) {
+    let _ = page
+    hrule(mut v, "r0", st.rule)
+    v.row("shared", ui.Box { w: .Fill, h: ui.Sizing.fixed(36.0), justify: .Center, style: st.shared_row }) { mut v =>
+        v.row("bar", ui.Box { w: ui.Sizing.fixed(bar_w), h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+            if s.cells.is_empty() {
+                v.text("t", "No cells yet — add a cell below to start writing.", st.t12_muted)
+                return
+            }
+            let ci = if s.active < s.cells.len() { s.active } else { 0 }
+            let kind = s.cells[ci].kind
+            let style = v.style(ui.Style { radius: 4.0, bg: .Some(st.p.surface), hover_bg: .Some(st.p.hover), border_w: 1.0, border: .Some(st.p.border) })
+            v.row("type", ui.Box { w: ui.Sizing.fixed(134.0), h: ui.Sizing.fixed(23.0), align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 7.0, bottom: 0.0 }, style }) { mut v =>
+                v.on_click(Msg.OpenMenu(Menu.CellType))
+                v.text("l", kind.label(), ts(mut v, medium(11.5), st.p.text))
+                v.space()
+                icon(mut v, "c", "chevron.down", 11.0, st.p.text)
+            }
+            v.space()
+            v.row("right", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                v.text("n", "${ci + 1}/${s.cells.len()}", st.t11_faint)
+                gap(mut v, "g", 2.0, 1.0)
+                sm_btn(mut v, "up", "arrow.up", ci > 0, st, Msg.MoveCell { cell: ci, up: true })
+                sm_btn(mut v, "down", "arrow.down", ci + 1 < s.cells.len(), st, Msg.MoveCell { cell: ci, up: false })
+                sm_btn(mut v, "add", "plus", true, st, Msg.AddCell { at: ci + 1, kind: .Markdown })
+                sm_btn(mut v, "dup", "doc.on.doc", true, st, Msg.DuplicateCell(ci))
+                let danger = v.style(ui.Style { radius: 5.0, hover_bg: .Some(st.p.danger_soft), pressed_bg: .Some(st.p.danger_soft) })
+                v.row("del", ui.Box { w: ui.Sizing.fixed(27.0), h: ui.Sizing.fixed(25.0), align: .Center, justify: .Center, style: danger }) { mut v =>
+                    v.on_click(Msg.DeleteCell(ci))
+                    icon(mut v, "i", "trash", 14.0, st.p.text2)
+                }
+            }
+        }
+    }
+    hrule(mut v, "r1", st.rule)
+    v.row("specific", ui.Box { w: .Fill, h: ui.Sizing.fixed(36.0), justify: .Center, style: st.specific_row }) { mut v =>
+        v.row("bar", ui.Box { w: ui.Sizing.fixed(bar_w), h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+            if s.cells.is_empty() { return }
+            let ci = if s.active < s.cells.len() { s.active } else { 0 }
+            let cv = s.cells[ci]
+            match cv.kind {
+                .Code => {
+                    let style = v.style(ui.Style { radius: 4.0, bg: .Some(st.p.surface), hover_bg: .Some(st.p.hover), border_w: 1.0, border: .Some(st.p.border) })
+                    v.row("lang", ui.Box { w: .Hug, h: ui.Sizing.fixed(23.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style }) { mut v =>
+                        v.on_click(Msg.OpenMenu(Menu.Language))
+                        v.text("l", lang_label(if cv.language.is_empty() { "javascript" } else { cv.language }), ts(mut v, medium(11.5), st.p.text))
+                        icon(mut v, "c", "chevron.down", 11.0, st.p.muted)
+                    }
+                    icon_label_btn(mut v, "copy", "doc.on.doc", "Copy", st, Msg.CopyCell(ci))
+                }
+                .Text => {
+                    let tools: [(str, str); 12] = [("bold", "Bold"), ("italic", "Italic"), ("underline", "Underline"), ("strikethrough", "Strikethrough"), ("textformat.size", "Heading"), ("list.bullet", "Bulleted List"), ("list.number", "Numbered List"), ("text.quote", "Blockquote"), ("chevron.left.forwardslash.chevron.right", "Inline Code"), ("link", "Insert Link"), ("tablecells", "Insert Table"), ("photo", "Attach")]
+                    for k in 0..tools.len() {
+                        let (glyph, label) = tools[k]
+                        v.row("t$k", ui.Box { w: ui.Sizing.fixed(27.0), h: ui.Sizing.fixed(25.0), align: .Center, justify: .Center, style: st.icon_btn }) { mut v =>
+                            v.on_click(if glyph == "photo" { Msg.Attach } else { Msg.Notice("$label: rich-text cells are edited as plain text in the native app") })
+                            icon(mut v, "i", glyph, 13.0, st.p.text2)
+                        }
+                    }
+                }
+                .Markdown => {
+                    icon_label_btn(mut v, "attach", "photo", "Attach", st, Msg.Attach)
+                    icon_label_btn(mut v, "linkpage", "link", "Link Page", st, Msg.OpenMenu(Menu.LinkPage))
+                    let on = false
+                    let shown = on
+                    let _ = shown
+                    let preview = s.md_preview.contains(cv.id)
+                    let style = if preview { st.icon_btn_on } else { st.icon_btn }
+                    let id = cv.id.clone()
+                    v.row("pv", ui.Box { w: .Hug, h: ui.Sizing.fixed(26.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style }) { mut v =>
+                        v.on_click(Msg.ToggleMdPreview(id.clone()))
+                        icon(mut v, "i", if preview { "eye.slash" } else { "eye" }, 13.0, if preview { st.p.accent_text } else { st.p.text2 })
+                        v.text("l", if preview { "Hide Preview" } else { "Preview" }, ts(mut v, sans(12.0), if preview { st.p.accent_text } else { st.p.text2 }))
+                    }
+                }
+                .Latex => { v.text("t", "LaTeX math syntax (rendered natively in Preview)", st.t115_muted) }
+                .Diagram => {
+                    v.text("t", "Templates:", ts(mut v, semi(11.0), st.p.muted))
+                    gap(mut v, "g", 2.0, 1.0)
+                    for k in 0..DIAGRAM_TEMPLATES.len() {
+                        let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.surface), hover_bg: .Some(st.p.hover), border_w: 1.0, border: .Some(st.p.strong) })
+                        v.row("t$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(22.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style }) { mut v =>
+                            v.on_click(Msg.Template(k))
+                            v.text("l", DIAGRAM_TEMPLATES[k].0, ts(mut v, medium(11.5), st.p.text))
+                        }
+                    }
+                }
+                .Todo => {
+                    let stats = sheaf.tasks.stats(cell_text(cv), s.now)
+                    let active = stats.pending + stats.done
+                    let pct = if active > 0 { stats.done.to_f32() / active.to_f32() } else { 0.0 }
+                    progress(mut v, "prog", 52.0, pct, st)
+                    gap(mut v, "g", 2.0, 1.0)
+                    v.text("n", "${stats.done}/$active", ts(mut v, semi(11.5), st.p.text))
+                    if stats.overdue > 0 { pt_chip(mut v, "od", "${stats.overdue} overdue", "due", 11.5 * 0.9, st) }
+                    if stats.today > 0 { pt_chip(mut v, "td", "${stats.today} today", "today", 11.5 * 0.9, st) }
+                    gap(mut v, "g2", 2.0, 1.0)
+                    icon_label_btn(mut v, "dates", "calendar.badge.clock", "Dates", st, Msg.ExpandDates)
+                    icon_label_btn(mut v, "archive", "archivebox", "Archive", st, Msg.ArchiveCell)
+                    v.row("help", ui.Box { w: ui.Sizing.fixed(27.0), h: ui.Sizing.fixed(25.0), align: .Center, justify: .Center, style: if s.todo_help { st.icon_btn_on } else { st.icon_btn } }) { mut v =>
+                        v.on_click(Msg.ToggleHelp)
+                        icon(mut v, "i", "questionmark.circle", 13.0, if s.todo_help { st.p.accent_text } else { st.p.text2 })
+                    }
+                }
+            }
+        }
+    }
+    if s.cells.len() > 0 && s.active < s.cells.len() && s.cells[s.active].kind == sheaf.CellType.Todo && s.todo_help {
+        hrule(mut v, "r2", st.rule)
+        let items: [(str, str); 8] = [
+            ("⌘+Enter or ⌘+I", "New task"), ("⌘+D", "Toggle done"), ("Alt+C / Ctrl+C", "Cancel task"), ("⌘+Shift+A", "Archive done")
+            ("t / c / h / l + Tab", "@today / @critical / @high / @low"), ("d / s / cr / tg / est + Tab", "@due() / @started() / @created() / @toggle() / @est()")
+            ("-- + Tab", "Section divider"), ("⌘+Shift+U", "Open URL")
+        ]
+        let flowed: Vec<Flowed> = []
+        for it in items { flowed.push(Flowed { text: "${it.0}|${it.1}", kind: 0, w: v.measure_text(it.0, bold(11.5)) + v.measure_text(": ${it.1}", sans(11.5)) }) }
+        v.col("help", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(12.0, 6.0), style: st.help_strip }) { mut v =>
+            let rows = wrap_items(flowed, 900.0, 14.0)
+            for r in 0..rows.len() {
+                v.row("r$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(15.0), gap: 14.0, align: .Center }) { mut v =>
+                    let row = rows[r]
+                    for k in 0..row.len() {
+                        let parts = std.text.split(row[k].text, "|")
+                        v.row("i$k", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                            v.text("k", parts[0], ts(mut v, bold(11.5), st.p.text2))
+                            v.text("d", ": ${parts[1]}", ts(mut v, sans(11.5), st.p.text2))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A `.todo-progress-track` of `w` points filled to `pct`.
+pub fn progress(mut v: ui.View<Msg>, key: str, w: f32, pct: f32, st: St) {
+    let track = v.style(ui.Style { radius: 999.0, bg: .Some(st.p.border), clip_children: true })
+    let fill = v.style(ui.Style { bg: .Some(st.p.emerald) })
+    v.row(key, ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(6.0), style: track }) { mut v =>
+        if pct > 0.0 { v.row("f", ui.Box { w: ui.Sizing.fixed(w * pct), h: .Fill, style: fill }) { mut _v => } }
+    }
+}
+
+priv fn draw_cell(s: State, mut v: ui.View<Msg>, i: u64, st: St, block_w: f32) {
+    let cv = s.cells[i]
+    let focused = i == s.active
+    let card = if focused {
+        v.style(ui.Style { radius: 8.0, bg: .Some(st.p.surface), border_w: 1.0, border: .Some(st.p.strong), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: if st.p.dark { 0.35 } else { 0.08 }, clip_children: true })
+    } else { st.cell }
+    let strip = v.style(ui.Style { bg: .Some(if focused { accent_of(cv.kind, st.p) } else { st.p.strong }) })
+    let cell_w = block_w - 2.0 - 3.0
+    let m = metrics(mut v, s, cv.kind, cell_w, cv.lines.len(), st)
+    v.row("w$i", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
+        v.col("grip", ui.Box { w: ui.Sizing.fixed(18.0), h: .Hug, pad: ui.Insets { left: 0.0, top: 8.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+            if focused { draw_grip(mut v, st) }
+        }
+        v.row("c$i", ui.Box { w: .Fill, h: .Hug, style: card }) { mut v =>
+            v.col("a", ui.Box { w: ui.Sizing.fixed(3.0), h: .Fill, style: strip }) { mut _v => }
+            v.col("body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                draw_lines(s, mut v, i, m, st)
+                if cv.kind == sheaf.CellType.Markdown && s.md_preview.contains(cv.id) {
+                    hrule(mut v, "pr", st.rule)
+                    v.col("pv", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 14.0), style: st.editor }) { mut v =>
+                        draw_md(mut v, "md", cell_text(cv), cell_w - 32.0, st, s.images)
+                    }
+                }
+            }
+        }
+        gap(mut v, "rg", 18.0, 1.0)
+    }
+}
+
+/// Lucide's GripVertical at 13pt: two columns of three dots in a 16x22 box, at 75% opacity.
+priv fn draw_grip(mut v: ui.View<Msg>, st: St) {
+    let dot = v.style(ui.Style { radius: 1.1, bg: .Some(st.p.faint), opacity: 0.75 })
+    v.col("g", ui.Box { w: ui.Sizing.fixed(16.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center, gap: 1.6 }) { mut v =>
+        for r in 0..3 {
+            v.row("r$r", ui.Box { w: .Hug, h: .Hug, gap: 1.6 }) { mut v =>
+                v.col("a", ui.Box { w: ui.Sizing.fixed(2.2), h: ui.Sizing.fixed(2.2), style: dot }) { mut _v => }
+                v.col("b", ui.Box { w: ui.Sizing.fixed(2.2), h: ui.Sizing.fixed(2.2), style: dot }) { mut _v => }
+            }
+        }
+    }
+}
+
+/// A cell's source lines: the line being edited is a text field, the rest are coloured,
+/// wrapped display rows that start editing where they are clicked.
+priv fn draw_lines(s: State, mut v: ui.View<Msg>, i: u64, m: Metrics, st: St) {
+    let cv = s.cells[i]
+    let code_like = cv.kind != sheaf.CellType.Todo && cv.kind != sheaf.CellType.Text
+    let colors = code_colors(s, st.p)
+    let bg = if code_like { v.style(ui.Style { bg: .Some(colors.bg) }) } else { st.surface }
+    let gutter_style = v.style(ui.Style { bg: .Some(colors.gutter_bg) })
+    // CodeMirror's highlightActiveLine: the cursor's line, the first one until it moves.
+    let active_line = if !code_like { cv.lines.len() } else if s.edit_cell == i { s.edit_line } else { 0 }
+    let line_style = v.style(ui.Style { bg: .Some(colors.line_bg) })
+    let gutter_line_style = v.style(ui.Style { bg: .Some(colors.gutter_line) })
+    let gutter_text = ts(mut v, mono(m.size), colors.gutter_fg)
+    let lang = match cv.kind {
+        .Code => if cv.language.is_empty() { "javascript" } else { cv.language.clone() }
+        .Markdown => "markdown"
+        .Latex => "latex"
+        .Diagram => "mermaid"
+        _ => "plaintext"
+    }
+    let fpad = field_pad(m.lh, m.size, 0.0, 0.0)
+    let field_style = match cv.kind {
+        .Text => v.style(ui.Style { bg: .Some(st.p.surface), color: .Some(st.p.text), font: sans(m.size), caret_ink: .Some(st.p.accent), pad: fpad })
+        .Todo => v.style(ui.Style { bg: .Some(st.p.surface), color: .Some(st.p.text), font: mono(m.size), caret_ink: .Some(st.p.accent), pad: fpad })
+        _ => v.style(ui.Style { bg: .Some(colors.line_bg), color: .Some(colors.fg), font: mono(m.size), caret_ink: .Some(st.p.accent), pad: fpad })
+    }
+    let plain_ink = if code_like { colors.fg } else { st.p.text }
+    let plain = ts(mut v, if m.mono { mono(m.size) } else { sans(m.size) }, plain_ink)
+    let vpad: f32 = 8.0
+    let editing = s.edit_cell == i
+    let empty = cv.lines.len() == 1 && cv.lines[0].value.is_empty() && !editing
+    v.col("lines", ui.Box { w: .Fill, h: .Hug, style: bg }) { mut v =>
+        if m.gutter > 0.0 {
+            v.row("pt", ui.Box { w: .Fill, h: ui.Sizing.fixed(vpad) }) { mut v => v.col("g", ui.Box { w: ui.Sizing.fixed(m.gutter), h: .Fill, style: gutter_style }) { mut _v => } }
+        } else { gap(mut v, "pt", 1.0, vpad) }
+        let state: u64 = 0
+        for j in 0..cv.lines.len() {
+            let line = cv.lines[j].value
+            let (toks, next) = if code_like { highlight(line, lang, state) } else { let one: Vec<Tok> = [Tok { at: 0, end: line.len(), kind: .Plain }]; (one, 0u64) }
+            state = next
+            let ci = i
+            let lj = j
+            let cw = m.cw
+            let lh = m.lh
+            let cols = m.cols
+            let left = m.left
+            let on_line = j == active_line
+            v.row("r$j", ui.Box { w: .Fill, h: .Hug, align: .Start, style: if on_line { line_style } else { ui.StyleId.none() } }) { mut v =>
+                if m.gutter > 0.0 {
+                    v.row("n", ui.Box { w: ui.Sizing.fixed(m.gutter), h: .Fill, align: .Start, justify: .End, pad: ui.Insets { left: 5.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: if on_line { gutter_line_style } else { gutter_style } }) { mut v =>
+                        v.row("t", ui.Box { w: .Hug, h: ui.Sizing.fixed(m.lh), align: .Center }) { mut v => v.text("t", "${j + 1}", gutter_text) }
+                    }
+                }
+                if editing && s.edit_line == j {
+                    v.row("pad", ui.Box { w: ui.Sizing.fixed(left), h: ui.Sizing.fixed(m.lh) }) { mut _v => }
+                    v.text_field("l$j", "", cv.lines[j], ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(m.lh), style: field_style }) { move ch => Msg.Line { cell: ci, line: lj, change: move ch } }
+                    bind_line_keys(s, mut v, ci, lj, cv.kind)
+                    gap(mut v, "rp", if m.left > 6.0 { m.left } else { 4.0 }, 1.0)
+                } else {
+                    v.col("d", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                        if empty {
+                            v.row("ph", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+                                v.text("t", placeholder_of(cv.kind), ts(mut v, if m.mono { mono(m.size) } else { sans(m.size) }, st.p.faint))
+                            }
+                        } else if code_like {
+                            let rows = wrap_cols(line, cols)
+                            let merged = merge(toks)
+                            for r in 0..rows.len() {
+                                let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
+                                draw_tokens(mut v, "w$r", line, merged, rows[r], to, m.size, lh, colors)
+                            }
+                        } else {
+                            let rows = wrap_cols(line, cols)
+                            for r in 0..rows.len() {
+                                let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
+                                v.row("w$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+                                    v.text("t", if rows[r] >= to { " " } else { line[rows[r]..to].clone() }, plain)
+                                }
+                            }
+                        }
+                    }
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { .. } => ui.Reply.Send(Msg.LineClick { cell: ci, line: lj, x: e.x - left, y: e.y, cw, lh, cols })
+                            _ => ui.Reply.Pass
+                        }
+                    }
+                }
+            }
+        }
+        if m.gutter > 0.0 {
+            v.row("pb", ui.Box { w: .Fill, h: ui.Sizing.fixed(vpad) }) { mut v => v.col("g", ui.Box { w: ui.Sizing.fixed(m.gutter), h: .Fill, style: gutter_style }) { mut _v => } }
+        } else { gap(mut v, "pb", 1.0, vpad) }
+    }
+}
+
+/// The editing keys of a line field (PlainTasks keys in To Do cells).
+priv fn bind_line_keys(s: State, mut v: ui.View<Msg>, ci: u64, li: u64, kind: sheaf.CellType) {
+    let _ = s
+    v.on_key(.Enter, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Enter })
+    v.on_key(.Backspace, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Backspace })
+    v.on_key(.Delete, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Delete })
+    v.on_key(.Up, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Up })
+    v.on_key(.Down, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Down })
+    v.on_key(.Tab, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Tab })
+    v.on_key(.Tab, ui.Mods { shift: true }, Msg.LineKey { cell: ci, line: li, key: .ShiftTab })
+    v.on_key(.Escape, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Escape })
+    v.on_key(.Enter, ui.Mods { shift: true }, Msg.AddCell { at: ci + 1, kind: .Markdown })
+    if kind == sheaf.CellType.Todo {
+        v.on_key(.Enter, ui.Mods { cmd: true }, Msg.LineKey { cell: ci, line: li, key: .NewTask })
+        v.on_key(.Char { ch: 105u32 }, ui.Mods { cmd: true }, Msg.LineKey { cell: ci, line: li, key: .NewTask })
+        v.on_key(.Char { ch: 100u32 }, ui.Mods { cmd: true }, Msg.LineKey { cell: ci, line: li, key: .Done })
+        v.on_key(.Char { ch: 99u32 }, ui.Mods { opt: true }, Msg.LineKey { cell: ci, line: li, key: .Cancel })
+        v.on_key(.Char { ch: 231u32 }, ui.Mods { opt: true }, Msg.LineKey { cell: ci, line: li, key: .Cancel })
+        v.on_key(.Char { ch: 99u32 }, ui.Mods { ctrl: true }, Msg.LineKey { cell: ci, line: li, key: .Cancel })
+        v.on_key(.Char { ch: 97u32 }, ui.Mods { cmd: true, shift: true }, Msg.LineKey { cell: ci, line: li, key: .Archive })
+        v.on_key(.Char { ch: 65u32 }, ui.Mods { cmd: true, shift: true }, Msg.LineKey { cell: ci, line: li, key: .Archive })
+    }
+    v.on_key(.Char { ch: 118u32 }, ui.Mods { cmd: true }, Msg.LineKey { cell: ci, line: li, key: .Paste })
+    v.on_key(.Char { ch: 117u32 }, ui.Mods { cmd: true, shift: true }, Msg.LineKey { cell: ci, line: li, key: .OpenUrl })
+    v.on_key(.Char { ch: 85u32 }, ui.Mods { cmd: true, shift: true }, Msg.LineKey { cell: ci, line: li, key: .OpenUrl })
+}
+
+priv fn draw_add_bar(mut v: ui.View<Msg>, n: u64, st: St, width: f32, outer: f32) {
+    let kinds: [(sheaf.CellType, str, str); 6] = [
+        (.Markdown, "doc.text", "Markdown"), (.Code, "chevron.left.forwardslash.chevron.right", "Code"), (.Todo, "checkmark.square", "To Do")
+        (.Text, "textformat", "Rich Text"), (.Latex, "sum", "LaTeX"), (.Diagram, "arrow.triangle.branch", "Diagram")
+    ]
+    let items: Vec<Flowed> = []
+    items.push(Flowed { text: "Add Cell:", kind: 9, w: v.measure_text("Add Cell:", semi(11.5)) + 4.0 })
+    for k in 0..kinds.len() { items.push(Flowed { text: "$k", kind: k.to_u8(), w: v.measure_text(kinds[k].2, medium(12.0)) + 18.0 + 18.0 + 2.0 }) }
+    let rows = wrap_items(items, width - 24.0 - 2.0, 6.0)
+    let style = v.style(ui.Style { radius: 8.0, bg: .Some(st.p.list), border_w: 1.0, border: .Some(st.p.strong) })
+    gap(mut v, "addgap", 1.0, 10.0)
+    v.col("addw", ui.Box { w: ui.Sizing.fixed(outer), h: .Hug, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+    v.col("add", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(12.0, 10.0), style }) { mut v =>
+        for r in 0..rows.len() {
+            v.row("r$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
+                let row = rows[r]
+                for k in 0..row.len() {
+                    let it = row[k]
+                    if it.kind == 9 {
+                        v.text("l", "Add Cell:", ts(mut v, semi(11.5), st.p.muted))
+                        gap(mut v, "lg", 4.0, 1.0)
+                    } else {
+                        let e = kinds[it.kind.to_u64()]
+                        button(mut v, "b${it.kind}", e.1, e.2, 0u8, true, st, Msg.AddCell { at: n, kind: e.0 })
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+// ---------------------------------------------------------------- preview pane
+
+/// The rendered page: header, then each cell.
+pub fn draw_preview(s: State, mut v: ui.View<Msg>, page: sheaf.PageSummary, st: St, width: f32) {
+    let size = st.prose
+    v.col("doc", ui.Box { w: ui.Sizing.fixed(width), h: .Hug }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+            let title = if page.title.is_empty() { "Untitled Page" } else { page.title.clone() }
+            flow(mut v, "h1", [sheaf.render.MRun { text: title }], Flow { size: size * 1.75, lh: size * 1.75 * 1.3, face: ui.FACE_BOLD, color: st.p.text, width }, st)
+            gap(mut v, "g", 1.0, 6.0)
+            let parts: Vec<Flowed> = []
+            for t in ["Book: ${page.book_name}", "·", "Updated ${datetime_label(s, page.updated_at)}"] { parts.push(Flowed { text: t.clone(), kind: 0, w: v.measure_text(t, sans(12.5)) }) }
+            let rows = wrap_items(parts, width, 8.0)
+            // A wrapping flex row (gap 8) inside `.rendered-prose`, whose line height is 1.7.
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let meta = ts(mut v, sans(12.5), st.p.muted)
+                for r in 0..rows.len() {
+                    v.row("r$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(12.5 * 1.7), gap: 8.0, align: .Center }) { mut v =>
+                        let row = rows[r]
+                        for k in 0..row.len() { v.text("t$k", row[k].text, meta) }
+                    }
+                }
+            }
+            if !page.tags.is_empty() {
+                gap(mut v, "g2", 1.0, 8.0)
+                v.row("tags", ui.Box { w: .Fill, h: ui.Sizing.fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+                    for k in 0..page.tags.len() {
+                        v.row("t$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st.tag_pill }) { mut v =>
+                            v.text("t", "#${page.tags[k]}", ts(mut v, sans(size * 0.8), st.p.accent_text))
+                        }
+                    }
+                }
+            }
+        }
+        hrule(mut v, "hr", st.rule)
+        gap(mut v, "hg", 1.0, 22.0)
+        for i in 0..s.cells.len() {
+            preview_cell(s, mut v, i, st, width)
+        }
+    }
+}
+
+/// One cell as the preview shows it.
+pub fn preview_cell(s: State, mut v: ui.View<Msg>, i: u64, st: St, width: f32) {
+    let cv = s.cells[i]
+    let text = cell_text(cv)
+    let key = "c$i"
+    match cv.kind {
+        .Markdown => {
+            v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v => draw_md(mut v, "md", text, width, st, s.images) }
+            gap(mut v, "g$i", 1.0, 9.0)
+        }
+        .Text => {
+            v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v => draw_md(mut v, "md", text, width, st, s.images) }
+            gap(mut v, "g$i", 1.0, 9.0)
+        }
+        .Code => {
+            v.col(key, ui.Box { w: .Fill, h: .Hug, style: st.code_box }) { mut v =>
+                v.row("head", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st.code_head }) { mut v =>
+                    v.text("l", lang_label(if cv.language.is_empty() { "plaintext" } else { cv.language }), ts(mut v, semi(11.0), st.p.muted))
+                    v.space()
+                    v.row("copy", ui.Box { w: .Hug, h: ui.Sizing.fixed(20.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st.icon_btn }) { mut v =>
+                        v.on_click(Msg.CopyCell(i))
+                        icon(mut v, "i", "doc.on.doc", 12.0, st.p.text2)
+                        v.text("t", "Copy", ts(mut v, sans(11.0), st.p.text2))
+                    }
+                }
+                hrule(mut v, "r", st.rule)
+                let c = code_colors(s, st.p)
+                let m = metrics(mut v, s, sheaf.CellType.Code, width - 2.0, cv.lines.len(), st)
+                let bg = v.style(ui.Style { bg: .Some(c.bg) })
+                v.col("src", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 8.0), style: bg }) { mut v =>
+                    colored_lines(mut v, "l", text, if cv.language.is_empty() { "plaintext" } else { cv.language }, m.size, m.lh, true, m.cols, c)
+                }
+            }
+            gap(mut v, "g$i", 1.0, 9.0)
+        }
+        .Latex => {
+            draw_latex(mut v, key, std.text.trim(text), st)
+        }
+        .Diagram => {
+            gap(mut v, "t$i", 1.0, 9.0)
+            draw_diagram(mut v, key, text, width, st)
+            gap(mut v, "g$i", 1.0, 9.0)
+        }
+        .Todo => {
+            gap(mut v, "t$i", 1.0, 9.0)
+            draw_todo(s, mut v, key, i, st, width)
+            gap(mut v, "g$i", 1.0, 9.0)
+        }
+    }
+}
+
+/// The interactive PlainTasks list of a To Do cell (`PreviewTodoCell`).
+pub fn draw_todo(s: State, mut v: ui.View<Msg>, key: str, ci: u64, st: St, width: f32) {
+    let cv = s.cells[ci]
+    let content = cell_text(cv)
+    let lines = sheaf.tasks.parse(content, s.now)
+    let stats = sheaf.tasks.stats(content, s.now)
+    let active = stats.pending + stats.done
+    let pct = if active > 0 { stats.done.to_f32() / active.to_f32() } else { 0.0 }
+    let vis = sheaf.tasks.filter_by_tags(lines, s.tag_filter)
+    let size = st.code
+    let lh = size * 1.65
+    let outer = v.style(ui.Style { radius: 8.0, bg: .Some(st.p.list), border_w: 1.0, border: .Some(st.p.border), clip_children: true })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: outer }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st.todo_bar }) { mut v =>
+            progress(mut v, "prog", 72.0, pct, st)
+            v.text("n", "${stats.done}/$active done", ts(mut v, semi(11.5), st.p.text))
+            if stats.overdue > 0 { pt_chip(mut v, "od", "${stats.overdue} overdue", "due", 11.5 * 0.9, st) }
+            if stats.today > 0 { pt_chip(mut v, "td", "${stats.today} today", "today", 11.5 * 0.9, st) }
+        }
+        hrule(mut v, "r1", st.rule)
+        if !stats.tags.is_empty() {
+            let items: Vec<Flowed> = []
+            items.push(Flowed { text: "Filter:", kind: 0, w: v.measure_text("Filter:", sans(11.0)) })
+            for t in stats.tags {
+                let label = "@${t.name} (${t.count})"
+                items.push(Flowed { text: t.name.clone(), kind: 1, w: v.measure_text(label, mono(11.0)) + 18.0 })
+            }
+            if !s.tag_filter.is_empty() { items.push(Flowed { text: "Clear", kind: 2, w: v.measure_text("Clear", sans(11.0)) + 14.0 }) }
+            let rows = wrap_items(items, width - 22.0, 5.0)
+            v.col("tags", ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets.xy(10.0, 5.0), style: st.todo_tagbar }) { mut v =>
+                for r in 0..rows.len() {
+                    v.row("r$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(19.0), gap: 5.0, align: .Center }) { mut v =>
+                        let row = rows[r]
+                        for k in 0..row.len() {
+                            let it = row[k]
+                            if it.kind == 0 { v.text("l", "Filter:", ts(mut v, sans(11.0), st.p.muted)); continue }
+                            if it.kind == 2 {
+                                v.row("clear", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st.icon_btn }) { mut v =>
+                                    v.on_click(Msg.FilterTag(""))
+                                    v.text("t", "Clear", ts(mut v, sans(11.0), st.p.text2))
+                                }
+                                continue
+                            }
+                            let on = s.tag_filter.contains(it.text)
+                            let count = tag_count(stats, it.text)
+                            let name = it.text.clone()
+                            v.row("t$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(19.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: if on { st.todo_filter_on } else { st.todo_filter } }) { mut v =>
+                                v.on_click(Msg.FilterTag(name.clone()))
+                                v.text("t", "@${it.text} ($count)", if on { st.todo_filter_text_on } else { st.todo_filter_text })
+                            }
+                        }
+                    }
+                }
+            }
+            hrule(mut v, "r2", st.rule)
+        }
+        v.col("list", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+            let hide_until: u64 = 0
+            let hide_indent: u64 = 0
+            let hiding = false
+            for k in 0..lines.len() {
+                let line = lines[k]
+                if hiding {
+                    if line.kind == sheaf.tasks.Kind.Blank || line.indent > hide_indent { continue }
+                    hiding = false
+                }
+                let _ = hide_until
+                if !vis[k] { continue }
+                match line.kind {
+                    .Blank => { gap(mut v, "b$k", 1.0, 6.0) }
+                    .Project => { todo_project(s, mut v, k, cv, line, stats, st, size); if s.collapsed.contains("${cv.id}:$k") { hiding = true; hide_indent = line.indent } }
+                    .ArchiveHeader => { todo_project(s, mut v, k, cv, line, stats, st, size); if s.collapsed.contains("${cv.id}:$k") { hiding = true; hide_indent = line.indent } }
+                    .Task => { todo_task(s, mut v, k, ci, line, st, size, lh, width - 20.0) }
+                    .Note => {
+                        if sheaf.tasks.is_archive_separator(line.raw) {
+                            v.col("s$k", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => hrule(mut v, "r", st.rule_strong) }
+                        } else {
+                            let ind = line.indent.to_f32() * 10.0 + 24.0
+                            v.row("n$k", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: ind, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                                let f = Flow { size: size * 0.92, lh: size * 0.92 * 1.65, face: FACE_ITALIC, color: st.p.muted, width: width - 20.0 - ind }
+                                flow(mut v, "t", [sheaf.render.MRun { text: line.text, italic: true }], f, st)
+                            }
+                        }
+                    }
+                }
+            }
+            // Quick add.
+            gap(mut v, "qg", 1.0, 8.0)
+            hrule(mut v, "qr", st.rule)
+            gap(mut v, "qg2", 1.0, 6.0)
+            v.row("quick", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                let qa_empty = ci >= s.quick_add.len() || s.quick_add[ci].value.is_empty()
+                let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.editor), border_w: 1.0, border: .Some(st.p.strong), color: .Some(ph_ink(qa_empty, st.p.text)), font: mono(12.0), caret_ink: .Some(st.p.accent), pad: field_pad(28.0, 12.0, 8.0, 8.0) })
+                if ci < s.quick_add.len() {
+                    v.text_field("f", "Quick add task... e.g. Ship v1.0 @high @due(+3)", s.quick_add[ci], ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(28.0), style }) { move ch => Msg.QuickAdd { cell: ci, change: move ch } }
+                    v.on_key(.Enter, ui.Mods {}, Msg.CommitQuickAdd(ci))
+                }
+                button(mut v, "add", "plus", "Add", 0u8, true, st, Msg.CommitQuickAdd(ci))
+            }
+        }
+    }
+}
+
+priv fn todo_project(s: State, mut v: ui.View<Msg>, k: u64, cv: CellView, line: sheaf.tasks.Line, stats: sheaf.tasks.Stats, st: St, size: f32) {
+    let ckey = "${cv.id}:$k"
+    let collapsed = s.collapsed.contains(ckey)
+    let ind = line.indent.to_f32() * 10.0
+    gap(mut v, "pg$k", 1.0, 6.0)
+    v.row("p$k", ui.Box { w: .Fill, h: ui.Sizing.fixed(size * 1.65 + 6.0), gap: 6.0, align: .Center, pad: ui.Insets { left: ind + 4.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: st.todo_project }) { mut v =>
+        v.on_click(Msg.ToggleProject(ckey.clone()))
+        icon(mut v, "c", if collapsed { "chevron.right" } else { "chevron.down" }, 13.0, st.p.text2)
+        let ink = if line.kind == sheaf.tasks.Kind.ArchiveHeader { st.p.muted } else { st.p.text }
+        v.text("t", "${line.text}:", ts(mut v, mono_bold(size), ink))
+        for ps in stats.projects {
+            if ps.line == k {
+                v.row("s", ui.Box { w: .Hug, h: ui.Sizing.fixed(16.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st.todo_stat }) { mut v =>
+                    v.text("t", "${ps.done}/${ps.total - ps.cancelled}", ts(mut v, medium(10.5), st.p.muted))
+                }
+            }
+        }
+    }
+}
+
+priv fn todo_task(s: State, mut v: ui.View<Msg>, k: u64, ci: u64, line: sheaf.tasks.Line, st: St, size: f32, lh: f32, width: f32) {
+    let _ = s
+    let ind = line.indent.to_f32() * 10.0 + 4.0
+    let (sym, ink) = match line.status {
+        .Some(sheaf.tasks.Status.Done) => (sheaf.tasks.DONE, st.p.success)
+        .Some(sheaf.tasks.Status.Cancelled) => (sheaf.tasks.CANCELLED, st.p.danger)
+        _ => (sheaf.tasks.PENDING, st.p.text2)
+    }
+    v.row("t$k", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start, pad: ui.Insets { left: ind, top: 2.0, right: 4.0, bottom: 2.0 }, style: st.todo_row }) { mut v =>
+        v.row("chk", ui.Box { w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(lh), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(Msg.PreviewToggle { cell: ci, line: k, cancel: false })
+            v.text("s", sym, ts(mut v, sans(14.0), ink))
+        }
+        v.col("x", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            task_text(mut v, "t", line.text, line.is_overdue, line.status, size, lh, width - ind - 18.0 - 6.0 - 26.0, st, true)
+        }
+        let dim = v.style(ui.Style { radius: 5.0, opacity: 0.55, hover_opacity: .Some(1.0), hover_bg: .Some(st.p.hover) })
+        v.row("cx", ui.Box { w: ui.Sizing.fixed(20.0), h: ui.Sizing.fixed(lh), align: .Center, justify: .Center, style: dim }) { mut v =>
+            v.on_click(Msg.PreviewToggle { cell: ci, line: k, cancel: true })
+            icon(mut v, "i", "xmark.circle", 12.0, st.p.text2)
+        }
+    }
+}
+
+priv fn tag_count(stats: sheaf.tasks.Stats, name: str) -> u64 {
+    for t in stats.tags { if t.name == name { return t.count } }
+    0
+}

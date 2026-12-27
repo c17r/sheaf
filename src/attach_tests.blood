@@ -1,0 +1,131 @@
+namespace sheaf.attach_tests
+
+test "attachments: ids, MIME types and scratch names" {
+    assert sheaf.attachment_id("/api/attachments/abc-12") == .Some("abc-12")
+    assert sheaf.attachment_id("https://example.com/x.png") == .None
+    let ids: Vec<str> = []
+    sheaf.attachment_ids("![a](/api/attachments/x1) and [b](/api/attachments/y2), ![a](/api/attachments/x1)", mut ids)
+    assert ids == ["x1", "y2"]
+    assert sheaf.mime_for("Shot.PNG") == "image/png"
+    assert sheaf.mime_for("notes.pdf") == "application/pdf"
+    assert sheaf.mime_for("README") == "application/octet-stream"
+    assert sheaf.path_file_name("/Users/me/Desktop/shot.png") == "shot.png"
+    assert sheaf.scratch_file_name("../a/b:c") == "_a_b_c"
+    assert sheaf.scratch_file_name("") == "attachment"
+}
+
+test "attachments: Text cells keep images and links through editing" {
+    let html = "<p>See <img src=\"/api/attachments/i1\" alt=\"shot.png\"> and <a href=\"/api/attachments/f1\" target=\"_blank\" rel=\"noreferrer\">doc.pdf</a></p><p>x &amp; y</p>"
+    let text = sheaf.html_to_text(html)
+    assert text == "See ![shot.png](/api/attachments/i1) and [doc.pdf](/api/attachments/f1)\n\nx & y"
+    let back = sheaf.text_to_html(text)
+    assert back == "<p>See <img src=\"/api/attachments/i1\" alt=\"shot.png\"> and <a href=\"/api/attachments/f1\">doc.pdf</a></p><p><br></p><p>x &amp; y</p>"
+    assert sheaf.html_to_text(back) == text
+    // Wiki links, brackets that are no link, and markup stay literal text.
+    assert sheaf.text_to_html("[[Page]] [not a link] a < b") == "<p>[[Page]] [not a link] a &lt; b</p>"
+    assert sheaf.html_to_text("<p><a name=\"top\">Top</a> <IMG SRC='/api/attachments/q' ALT='Q'></p>") == "Top ![Q](/api/attachments/q)"
+}
+
+test "attachments: markdown images become their own blocks" {
+    let b = sheaf.render.parse_md("Intro\n![shot](/api/attachments/i1)\n\nAfter")
+    assert b.len() == 3
+    assert b[0].kind == sheaf.render.MKind.Para && !b[0].joined
+    assert b[1].kind == sheaf.render.MKind.Image && b[1].src == "/api/attachments/i1" && b[1].alt == "shot" && b[1].joined
+    assert b[2].kind == sheaf.render.MKind.Para && !b[2].joined
+    // Alone in a paragraph, an image is the paragraph.
+    let one = sheaf.render.parse_md("![](/api/attachments/i2)")
+    assert one.len() == 1 && one[0].kind == sheaf.render.MKind.Image && !one[0].joined
+    // Headings and table cells show an image's alt text.
+    let t = sheaf.render.parse_md("| a |\n|---|\n| ![pic](/api/attachments/i3) |")
+    assert t[0].kind == sheaf.render.MKind.Table
+    assert t[0].rows[1][0].len() == 1 && t[0].rows[1][0][0].text == "pic" && t[0].rows[1][0][0].image.is_empty()
+}
+
+test "attachments: attach to Markdown and Text cells, paste, preview" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let p = lib.create_page(sheaf.NewPage {
+            title: "Shots"
+            cells: [
+                sheaf.NewCell { kind: .Markdown, content: "# Notes" }
+                sheaf.NewCell { kind: .Text, content: "<p>Hello</p>" }
+                sheaf.NewCell { kind: .Code, content: "x" }
+            ]
+        })?
+        let pid = p.summary.id
+        let app = sheaf.app.State {}
+        sheaf.app.load(lib, mut app, sheaf.Settings { auto_timestamp: false })
+        let cmds = ui.Cmds<sheaf.app.Msg>.new()
+
+        // Attach on a Markdown cell asks for files to append; Code cells have no Attach.
+        app.active = 2
+        sheaf.app.update(lib, mut app, .Attach, mut cmds)
+        assert app.ask is .None
+        app.active = 0
+        sheaf.app.update(lib, mut app, .Attach, mut cmds)
+        if app.ask is .Pick { cell, at_caret, .. } { assert cell == 0 && !at_caret } else { assert false }
+        app.ask = .None
+
+        // The chosen file is stored in the library and appended as the browser build did.
+        let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+        sheaf.app.update(lib, mut app, .Attached { cell: 0, line: 0, col: 0, at_caret: false, files: [sheaf.NewFile { name: "shot.png", mime: "image/png", data: png.clone() }] }, mut cmds)
+        let .Some(c0) = lib.cell(app.cells[0].id)? else { assert false; return }
+        let ids: Vec<str> = []
+        sheaf.attachment_ids(c0.content, mut ids)
+        assert ids.len() == 1
+        let png_id = ids[0].clone()
+        assert c0.content == "# Notes\n![shot.png](/api/attachments/$png_id)\n"
+        assert app.attachments == 1
+        assert app.status == "Attached \"shot.png\" within Library"
+        let .Some((meta, data)) = lib.attachment(png_id)? else { assert false; return }
+        assert meta.filename == "shot.png" && meta.mime_type == "image/png" && meta.size_bytes == 4 && data == png
+        assert meta.page_id == .Some(pid.clone())
+
+        // A Text cell being edited takes the file at its caret, as a link for a non-image.
+        app.active = 1
+        sheaf.app.focus_line(mut app, 1, 0, 5, mut cmds)
+        sheaf.app.update(lib, mut app, .Attach, mut cmds)
+        if app.ask is .Pick { cell, line, col, at_caret } { assert cell == 1 && line == 0 && col == 5 && at_caret } else { assert false }
+        app.ask = .None
+        let pdf: Vec<u8> = [37u8, 80u8, 68u8, 70u8]
+        sheaf.app.update(lib, mut app, .Attached { cell: 1, line: 0, col: 5, at_caret: true, files: [sheaf.NewFile { name: "report.pdf", mime: "application/pdf", data: pdf }] }, mut cmds)
+        let .Some(c1) = lib.cell(app.cells[1].id)? else { assert false; return }
+        let pdf_ids: Vec<str> = []
+        sheaf.attachment_ids(c1.content, mut pdf_ids)
+        assert pdf_ids.len() == 1
+        let pdf_id = pdf_ids[0].clone()
+        let .Some((pdf_meta, _)) = lib.attachment(pdf_id)? else { assert false; return }
+        assert pdf_meta.filename == "report.pdf" && pdf_meta.mime_type == "application/pdf"
+        assert app.attachments == 2
+        assert c1.content == "<p>Hello<a href=\"/api/attachments/$pdf_id\">report.pdf</a></p>"
+        assert app.status == "Stored \"report.pdf\" within Library"
+
+        // Reopening the page keeps the link editable.
+        sheaf.app.load(lib, mut app, sheaf.Settings { auto_timestamp: false })
+        assert app.cells[1].lines[0].value == "Hello[report.pdf](/api/attachments/$pdf_id)"
+
+        // ⌘V leaves the pasteboard to the main loop; its text comes back as PasteText.
+        sheaf.app.focus_line(mut app, 2, 0, 1, mut cmds)
+        sheaf.app.update(lib, mut app, .LineKey { cell: 2, line: 0, key: .Paste }, mut cmds)
+        if app.ask is .Paste { cell, line, anchor, caret } { assert cell == 2 && line == 0 && anchor == 1 && caret == 1 } else { assert false }
+        app.ask = .None
+
+        // The preview draws decoded images, broken ones and ones still loading.
+        app.images.push(sheaf.app.Img { id: png_id.clone(), w: 1600.0, h: 900.0, ok: true })
+        app.mode = sheaf.app.Mode.Preview
+        let w = ui.Scene.open_in<sheaf.app.Msg>(1, 4096, 1320.0, 820.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        app.images[0].ok = false
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        app.images = []
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        app.mode = sheaf.app.Mode.Split
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+    }
+}

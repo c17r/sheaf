@@ -1,0 +1,165 @@
+/// The main loop's native work (`native/sheaf_mac.m`): the open panel and pasteboard for
+/// attaching files, and decoding attachment images for the preview. `update` only records an
+/// `Ask`; `pump` runs between UI turns, where AppKit can run a panel, and sends the result
+/// back as a message.
+namespace sheaf.app
+
+/// The C functions in `native/sheaf_mac.m` (stubs elsewhere). Results land in one shared buffer
+/// that `take` copies out.
+pub extern service Platform {
+    fn take(mut out: [u8]) -> i64 = "sheaf_native_take"
+    fn pick_files(multiple: i32) -> i64 = "sheaf_native_pick_files"
+    fn pasteboard_files() -> i64 = "sheaf_native_pasteboard_files"
+    fn pasteboard_image() -> i64 = "sheaf_native_pasteboard_image"
+    fn decode_image(data: [u8], max_w: u32, max_h: u32) -> i64 = "sheaf_native_decode_image"
+    fn image_dims(mut out: [u32]) -> () = "sheaf_native_image_dims"
+}
+
+/// Texture limits for preview images: twice the widest column (Retina), and a tall cap.
+priv const IMAGE_MAX_W: u32 = 1840
+priv const IMAGE_MAX_H: u32 = 8192
+/// Decoded images kept beyond those the open page shows.
+priv const IMAGE_CACHE: u64 = 40
+
+priv fn take_bytes(n: i64) -> Vec<u8> needs { Platform } {
+    let buf = Vec.zeroed_u8(n.to_u64())
+    let _ = Platform.take(mut buf)
+    buf
+}
+
+/// Reads the files at `paths` (one per line) for attaching; unreadable ones are reported.
+priv fn read_files(paths: str, mut files: Vec<sheaf.NewFile>, mut failed: Vec<str>) needs { std.sys.Fs } {
+    for p in std.text.split(paths, "\n") {
+        if p.is_empty() { continue }
+        let name = sheaf.path_file_name(p)
+        let data = std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => { failed.push(name); continue }
+        }
+        files.push(sheaf.NewFile { name: name.clone(), mime: sheaf.mime_for(name), data })
+    }
+}
+
+priv fn accepts_files(s: State, cell: u64) -> bool {
+    cell < s.cells.len() && (s.cells[cell].kind == sheaf.CellType.Markdown || s.cells[cell].kind == sheaf.CellType.Text)
+}
+
+/// Runs the native work `update` asked for, then keeps the open page's images decoded.
+pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>)
+    needs { Platform, sheaf.Sql, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, ui.WindowHost } {
+    let ask = s.ask
+    s.ask = .None
+    let msg: Option<Msg> = match ask {
+        .None => .None
+        .Pick { cell, line, col, at_caret } => {
+            let n = Platform.pick_files(0)
+            if n == -2 {
+                .Some(Msg.Notice("Attaching files is not available on this platform yet"))
+            } else if n <= 0 {
+                .None
+            } else {
+                let files: Vec<sheaf.NewFile> = []
+                let failed: Vec<str> = []
+                read_files(std.text.from_utf8_lossy(take_bytes(n).view_of()), mut files, mut failed)
+                if files.is_empty() {
+                    .Some(Msg.Notice("Upload failed: could not read ${std.text.join(failed, ", ")}"))
+                } else {
+                    .Some(Msg.Attached { cell, line, col, at_caret, files })
+                }
+            }
+        }
+        .Paste { cell, line, anchor, caret } => {
+            let files: Vec<sheaf.NewFile> = []
+            let failed: Vec<str> = []
+            if accepts_files(s, cell) {
+                let n = Platform.pasteboard_files()
+                if n > 0 {
+                    read_files(std.text.from_utf8_lossy(take_bytes(n).view_of()), mut files, mut failed)
+                } else {
+                    let m = Platform.pasteboard_image()
+                    // A pasted screenshot is named as the browser named it.
+                    if m > 0 { files.push(sheaf.NewFile { name: "image.png", mime: "image/png", data: take_bytes(m) }) }
+                }
+            }
+            if !files.is_empty() {
+                let col = if anchor < caret { anchor } else { caret }
+                .Some(Msg.Attached { cell, line, col, at_caret: true, files })
+            } else if !failed.is_empty() {
+                .Some(Msg.Notice("Attachment upload failed: could not read ${std.text.join(failed, ", ")}"))
+            } else {
+                .Some(Msg.PasteText { cell, line, anchor, caret })
+            }
+        }
+    }
+    if move msg is .Some(m) {
+        let _ = r.send(mut s, ui.app.MAIN, move m) { mut st, move m2, mut c => handle(mut lib, mut st, move m2, mut c) }
+        r.invalidate(ui.app.MAIN)
+    }
+    sync_images(lib, mut s, mut r)
+    sync_cursor(s, mut r)
+}
+
+/// Shows the column-resize cursor over a pane divider and while one is dragged; the window has
+/// one cursor, so the app sets it as the pointer moves.
+priv fn sync_cursor(s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        let hot = lw.session.scene.hovered()
+        let over = s.drag.is_some() || hot == divider_id(Edge.Sidebar) || hot == divider_id(Edge.PageList) || hot == divider_id(Edge.Split)
+        let _ = lw.sh.set_cursor(if over { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.Default })
+    }
+}
+
+priv fn has_img(imgs: Vec<Img>, id: str) -> bool {
+    for e in imgs { if e.id == id { return true } }
+    false
+}
+
+/// Decodes and uploads the images the open page's Markdown and Text cells reference, and
+/// frees old ones once more than `IMAGE_CACHE` are held.
+priv fn sync_images(lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>)
+    needs { Platform, sheaf.Sql, ui.WindowHost } {
+    let ids: Vec<str> = []
+    for cv in s.cells {
+        if cv.kind == sheaf.CellType.Markdown || cv.kind == sheaf.CellType.Text { sheaf.attachment_ids(cell_text(cv), mut ids) }
+    }
+    let added = false
+    for id in ids {
+        if has_img(s.images, id) { continue }
+        let e = Img { id: id.clone() }
+        let got = lib.attachment(id) catch { sheaf.SqlError { .. } => .None }
+        if got is .Some((a, data)) {
+            if sheaf.is_image_mime(a.mime_type) || a.mime_type == "application/octet-stream" {
+                let n = Platform.decode_image(data.view_of(), IMAGE_MAX_W, IMAGE_MAX_H)
+                if n > 0 {
+                    let px = take_bytes(n)
+                    let dims: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+                    Platform.image_dims(mut dims)
+                    let up = ui.ImageId.none()
+                    let _ = r.with_window(ui.app.MAIN) { mut sh => up = sh.upload_image(px.view_of(), dims[2].to_u64(), dims[3].to_u64()) }
+                    if !up.is_none() {
+                        e.image = up
+                        e.w = dims[0].to_f32()
+                        e.h = dims[1].to_f32()
+                        e.ok = true
+                    }
+                }
+            }
+        }
+        s.images.push(e)
+        added = true
+    }
+    if s.images.len() > IMAGE_CACHE + ids.len() {
+        let kept: Vec<Img> = []
+        for e in s.images {
+            if ids.contains(e.id) { kept.push(e.clone()); continue }
+            if !e.image.is_none() {
+                let img = e.image
+                let _ = r.with_window(ui.app.MAIN) { mut sh => sh.release_image(img) }
+            }
+        }
+        s.images = kept
+    }
+    if added { r.invalidate(ui.app.MAIN) }
+}

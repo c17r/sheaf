@@ -1,0 +1,647 @@
+/// The library task list, the drop-down menus, the modals and presentation mode.
+namespace sheaf.app
+
+// ---------------------------------------------------------------- library tasks
+
+priv fn status_label(k: u64) -> str {
+    match k {
+        0 => "Open"
+        1 => "Done"
+        2 => "Cancelled"
+        _ => "All"
+    }
+}
+
+priv fn priority_label(p: Option<sheaf.tasks.Priority>) -> str {
+    match p {
+        .Some(.Critical) => "@critical"
+        .Some(.High) => "@high"
+        .Some(.Low) => "@low"
+        .None => "Any Priority"
+    }
+}
+
+priv fn task_book_label(s: State) -> str {
+    if s.task_book is .Some(id) {
+        for b in s.books { if b.id == id { return b.name.clone() } }
+    }
+    "All Books"
+}
+
+/// The x of each control in the tasks filter row: (book select, priority select).
+priv fn task_filter_xs(mut v: ui.View<Msg>, s: State) -> (f32, f32) {
+    let seg: f32 = 4.0 + 2.0
+    let segw = seg + v.measure_text("Open", semi(12.0)) + v.measure_text("Done", medium(12.0)) + v.measure_text("Cancelled", medium(12.0)) + v.measure_text("All", medium(12.0)) + 80.0
+    let today = v.measure_text("@today", medium(12.0)) + 13.0 + 5.0 + 18.0 + 2.0
+    let overdue = v.measure_text("Overdue", medium(12.0)) + 13.0 + 5.0 + 18.0 + 2.0
+    let book = fmax(v.measure_text(task_book_label(s), sans(12.0)) + 44.0, 120.0)
+    let x0 = 24.0 + segw + 8.0 + today + 8.0 + overdue + 8.0
+    (x0, x0 + book + 8.0)
+}
+
+pub fn draw_tasks(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    let _ = g
+    v.col("ws", ui.Box { w: .Fill, h: .Fill, style: st.editor }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 14.0 }, style: st.surface }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("h", "Library Tasks", ts(mut v, bold(19.0), st.p.text))
+                    v.text("s", "Aggregated across all PlainTasks To Do cells in this library · ${s.tasks.len()} shown", ts(mut v, sans(12.5), st.p.muted))
+                }
+                search_box(mut v, "search", "Filter tasks...", s.task_search, ui.Sizing.fixed(260.0), st) { move ch => Msg.TaskSearch(move ch) }
+            }
+            v.row("filters", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+                v.row("seg", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(2.0), style: st.seg }) { mut v =>
+                    for k in 0..4 {
+                        let on = s.task_status == k
+                        v.row("s$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: if on { st.seg_btn_on } else { st.seg_btn } }) { mut v =>
+                            v.on_click(Msg.TaskStatus(k))
+                            v.text("l", status_label(k), ts(mut v, if on { semi(12.0) } else { medium(12.0) }, if on { st.p.text } else { st.p.text2 }))
+                        }
+                    }
+                }
+                button(mut v, "today", "calendar", "@today", if s.task_today { 1u8 } else { 0u8 }, true, st, Msg.TaskToday)
+                if s.task_overdue {
+                    let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.danger), border_w: 1.0, border: .Some(st.p.danger) })
+                    v.row("overdue", ui.Box { w: .Hug, h: ui.Sizing.fixed(26.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style }) { mut v =>
+                        v.on_click(Msg.TaskOverdue)
+                        icon(mut v, "i", "exclamationmark.circle", 13.0, rgb(0xffffffu32))
+                        v.text("l", "Overdue", st.btn_text_primary)
+                    }
+                } else {
+                    button(mut v, "overdue", "exclamationmark.circle", "Overdue", 0u8, true, st, Msg.TaskOverdue)
+                }
+                let book = task_book_label(s)
+                let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.subtle), hover_bg: .Some(st.p.hover), border_w: 1.0, border: .Some(st.p.border) })
+                v.row("book", ui.Box { w: .Hug, min_w: 120.0, h: ui.Sizing.fixed(26.0), gap: 12.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 }, style }) { mut v =>
+                    v.on_click(Msg.OpenMenu(Menu.TaskBook))
+                    v.text("l", book, ts(mut v, sans(12.5), st.p.text))
+                    icon(mut v, "c", "chevron.down", 11.0, st.p.text)
+                }
+                v.row("prio", ui.Box { w: .Hug, min_w: 100.0, h: ui.Sizing.fixed(26.0), gap: 12.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 }, style }) { mut v =>
+                    v.on_click(Msg.OpenMenu(Menu.TaskPriority))
+                    v.text("l", priority_label(s.task_priority), ts(mut v, sans(12.5), st.p.text))
+                    icon(mut v, "c", "chevron.down", 11.0, st.p.text)
+                }
+                v.row("arch", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.on_click(Msg.TaskArchive)
+                    checkbox(mut v, "c", s.task_archive, st)
+                    v.text("l", "Include Archive", ts(mut v, sans(12.5), st.p.text2))
+                }
+            }
+            if !s.task_tags.is_empty() || s.task_tag is .Some(_) {
+                let items: Vec<Flowed> = []
+                items.push(Flowed { text: "Tags:", kind: 0, w: v.measure_text("Tags:", sans(11.5)) })
+                if s.task_tag is .Some(t) { items.push(Flowed { text: t.clone(), kind: 2, w: v.measure_text("@$t ×", mono(11.0)) + 18.0 }) }
+                for t in s.task_tags {
+                    if s.task_tag is .Some(cur) && cur == t.name { continue }
+                    items.push(Flowed { text: "${t.name}\u{1}${t.count}", kind: 1, w: v.measure_text("@${t.name} (${t.count})", mono(11.0)) + 18.0 })
+                }
+                let rows = wrap_items(items, g.ws_w - 48.0, 6.0)
+                v.col("tags", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    for r in 0..rows.len() {
+                        v.row("r$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+                            let row = rows[r]
+                            for k in 0..row.len() {
+                                let it = row[k]
+                                if it.kind == 0 { v.text("l", "Tags:", st.t115_muted); continue }
+                                let parts = std.text.split(it.text, "\u{1}")
+                                let name = parts[0].clone()
+                                let label = if it.kind == 2 { "@$name ×" } else { "@$name (${parts[1]})" }
+                                let on = it.kind == 2
+                                v.row("t$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: if on { st.todo_filter_on } else { st.todo_filter } }) { mut v =>
+                                    v.on_click(Msg.TaskTag(name.clone()))
+                                    v.text("t", label, if on { st.todo_filter_text_on } else { st.todo_filter_text })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hrule(mut v, "hr", st.rule)
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 60.0 } }) { mut v =>
+            if s.tasks.is_empty() {
+                v.col("empty", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0, pad: ui.Insets.all(40.0) }) { mut v =>
+                    let dim = v.style(ui.Style { opacity: 0.4 })
+                    v.row("i", ui.Box { w: .Hug, h: .Hug, style: dim }) { mut v => icon(mut v, "g", "checkmark.circle", 36.0, st.p.muted) }
+                    gap(mut v, "g", 1.0, 6.0)
+                    v.text("t", "No matching tasks", ts(mut v, semi(13.0), st.p.text2))
+                    v.text("s", "Add a To Do (PlainTasks) cell to any page to track tasks here.", ts(mut v, sans(12.5), st.p.muted))
+                }
+            }
+            let width = g.ws_w - 48.0 - 28.0 - 2.0 - 18.0 - 10.0 - 10.0 - 29.0
+            for k in 0..s.tasks.len() { task_card(s, mut v, k, st, width) }
+        }
+    }
+}
+
+priv fn task_card(s: State, mut v: ui.View<Msg>, k: u64, st: St, width: f32) {
+    let t = s.tasks[k]
+    let (sym, ink) = match t.status {
+        .Done => (sheaf.tasks.DONE, st.p.success)
+        .Cancelled => (sheaf.tasks.CANCELLED, st.p.danger)
+        .Pending => (sheaf.tasks.PENDING, st.p.text2)
+    }
+    let cell = t.cell_id.clone()
+    let line = t.line
+    let page = t.page_id.clone()
+    v.row("k$k", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start, pad: ui.Insets.xy(14.0, 10.0), style: st.task_card }) { mut v =>
+        v.row("chk", ui.Box { w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(21.0), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(Msg.ToggleTask { cell: cell.clone(), line, cancel: false })
+            v.text("s", sym, ts(mut v, sans(16.0), ink))
+        }
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            task_text(mut v, "t", t.text, t.is_overdue, .Some(t.status), 13.5, 19.5, width, st, false)
+            v.row("crumbs", ui.Box { w: .Fill, h: ui.Sizing.fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                let meta = ts(mut v, sans(11.5), st.p.muted)
+                v.row("book", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                    icon(mut v, "i", "book", 11.0, st.p.muted)
+                    v.text("t", t.book_name, meta)
+                }
+                v.text("s1", "›", meta)
+                v.row("page", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: st.icon_btn }) { mut v =>
+                    v.on_click(Msg.Open(page.clone()))
+                    v.text("t", t.page_title, ts(mut v, medium(11.5), st.p.accent))
+                    icon(mut v, "i", "arrow.up.right.square", 11.0, st.p.accent)
+                }
+                if !t.project_path.is_empty() {
+                    v.text("s2", "›", meta)
+                    v.text("pp", std.text.join(t.project_path, " / "), meta)
+                }
+            }
+        }
+        v.row("cx", ui.Box { w: ui.Sizing.fixed(29.0), h: ui.Sizing.fixed(26.0), align: .Center, justify: .Center, style: st.icon_btn }) { mut v =>
+            v.on_click(Msg.ToggleTask { cell: cell.clone(), line, cancel: true })
+            icon(mut v, "i", "xmark.circle", 15.0, st.p.text2)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- menus
+
+/// A drop-down menu at `(x, y)`, `w` points wide.
+@inline
+priv fn menu_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, st: St, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("m", ui.Box { w: ui.Sizing.fixed(w), h: .Hug, pad: ui.Insets.all(4.0), style: st.menu }) { mut v => body(mut v) }
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, key: str, glyph: str, label: str, danger: bool, checked: bool, st: St, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st.menu_item }) { mut v =>
+        v.on_click(move msg)
+        if !glyph.is_empty() { icon(mut v, "i", glyph, 14.0, if danger { st.p.danger } else { st.p.text2 }) }
+        v.text("l", label, if danger { st.menu_danger } else { st.menu_text })
+        if checked {
+            v.space()
+            icon(mut v, "c", "checkmark", 12.0, st.p.accent)
+        }
+    }
+}
+
+priv fn menu_divider(mut v: ui.View<Msg>, key: str, st: St) {
+    v.col(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(9.0), justify: .Center }) { mut v => hrule(mut v, "r", st.rule) }
+}
+
+/// The y of the sticky header's shared cell row.
+priv fn shared_row_y(s: State, mut v: ui.View<Msg>, g: Geo) -> f32 {
+    let banner = if s.page is .Some(p) { if p.is_trashed { 43.0 } else { 0.0 } } else { 0.0 }
+    let (_, bw) = block_x(g)
+    let rows: f32 = if s.page is .Some(p) {
+        let items: Vec<Flowed> = []
+        for t in p.tags { items.push(Flowed { text: t.clone(), kind: 0, w: v.measure_text("#$t", sans(12.0)) + 31.0 }) }
+        wrap_items(items, bw, 6.0).len().to_f32()
+    } else { 0.0 }
+    47.0 + banner + 14.0 + 32.0 + 8.0 + rows * 26.0 + 20.0 + 10.0 + 1.0
+}
+
+pub fn draw_menu(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    match s.menu {
+        .None => {}
+        .Library => {
+            menu_at(mut v, "menu", 12.0, 48.0, 224.0, st) { mut v =>
+                menu_item(mut v, "open", "folder", "Open / New Library...", false, false, st, Msg.OpenModal(Modal.Library))
+                menu_item(mut v, "import", "square.and.arrow.up", "Import Quiver (.qvlibrary)...", false, false, st, Msg.OpenModal(Modal.Import))
+                menu_divider(mut v, "d", st)
+                menu_item(mut v, "close", "rectangle.portrait.and.arrow.right", "Close Library", true, false, st, Msg.Quit)
+            }
+        }
+        .PageActions => {
+            let trashed = if s.page is .Some(p) { p.is_trashed } else { false }
+            menu_at(mut v, "menu", s.settings.sidebar_width + 1.0 + s.settings.page_list_width - 10.0 - 195.0, 42.0, 195.0, st) { mut v =>
+                menu_item(mut v, "dup", "doc.on.doc", "Duplicate Page", false, false, st, Msg.Duplicate)
+                menu_divider(mut v, "d", st)
+                if trashed {
+                    menu_item(mut v, "restore", "arrow.uturn.backward", "Restore Page", false, false, st, Msg.Restore)
+                    menu_item(mut v, "delete", "trash", "Delete Permanently", true, false, st, Msg.DeleteForever)
+                } else {
+                    menu_item(mut v, "trash", "trash", "Move to Trash", true, false, st, Msg.Trash)
+                }
+            }
+        }
+        .Export => {
+            menu_at(mut v, "menu", g.w - 14.0 - 195.0, 42.0, 195.0, st) { mut v =>
+                menu_item(mut v, "md", "doc.text", "Export Markdown (.md)", false, false, st, Msg.ExportMd)
+                menu_item(mut v, "html", "doc.richtext", "Export Standalone HTML", false, false, st, Msg.ExportHtml)
+                menu_item(mut v, "book", "books.vertical", "Export Book (.md)", false, false, st, Msg.ExportBook(""))
+            }
+        }
+        .BookPicker => {
+            let cur = if s.page is .Some(p) { p.book_id.clone() } else { "" }
+            menu_at(mut v, "menu", g.ws_x + (if s.show_panes { 14.0 } else { BRAND_X }) + 28.0 + 6.0, 40.0, 200.0, st) { mut v =>
+                for b in s.books { menu_item(mut v, "b${b.id}", "", b.name, false, b.id == cur, st, Msg.MoveToBook(b.id.clone())) }
+            }
+        }
+        .Sort => {
+            let opts: [(sheaf.SortField, bool, str); 5] = [(.Updated, false, "Updated (Newest)"), (.Updated, true, "Updated (Oldest)"), (.Created, false, "Created (Newest)"), (.Title, true, "Title (A–Z)"), (.Title, false, "Title (Z–A)")]
+            menu_at(mut v, "menu", s.settings.sidebar_width + 1.0 + s.settings.page_list_width - 10.0 - 170.0, 102.0, 170.0, st) { mut v =>
+                for k in 0..5 {
+                    let (f, asc, label) = opts[k]
+                    menu_item(mut v, "s$k", "", label, false, s.sort == f && s.ascending == asc, st, Msg.SetSort { field: f, ascending: asc })
+                }
+            }
+        }
+        .CellType => {
+            let (x, _) = block_x(g)
+            let y = shared_row_y(s, mut v, g) + 30.0
+            let cur = if s.active < s.cells.len() { s.cells[s.active].kind } else { sheaf.CellType.Markdown }
+            let labels: [(sheaf.CellType, str); 6] = [(.Text, "textformat"), (.Code, "chevron.left.forwardslash.chevron.right"), (.Markdown, "doc.text"), (.Latex, "sum"), (.Diagram, "arrow.triangle.branch"), (.Todo, "checkmark.square")]
+            menu_at(mut v, "menu", x, y, 200.0, st) { mut v =>
+                for k in 0..6 {
+                    let (kind, glyph) = labels[k]
+                    menu_item(mut v, "k$k", glyph, kind.label(), false, kind == cur, st, Msg.SetKind(kind))
+                }
+            }
+        }
+        .Language => {
+            let (x, _) = block_x(g)
+            let y = shared_row_y(s, mut v, g) + 36.0 + 1.0 + 30.0
+            let cur = if s.active < s.cells.len() { s.cells[s.active].language.clone() } else { "" }
+            let room = fmax(g.h - y - 16.0, 120.0)
+            let menu_scroll = v.style(ui.Style { radius: 8.0, bg: .Some(st.p.surface), border_w: 1.0, border: .Some(st.p.strong), shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.35, overlay: true, blocks_input: false, clip_children: true })
+            v.col("menu", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.scroll("m", ui.Box { w: ui.Sizing.fixed(230.0), h: ui.Sizing.fixed(fmin(room, 320.0)), pad: ui.Insets.all(6.0), style: menu_scroll }) { mut v =>
+                    for k in 0..LANGS.len() {
+                        let (id, label) = LANGS[k]
+                        menu_item(mut v, "l$k", "", label, false, id == cur, st, Msg.SetLanguage(id.clone()))
+                    }
+                }
+            }
+        }
+        .LinkPage => {
+            let (x, _) = block_x(g)
+            let y = shared_row_y(s, mut v, g) + 36.0 + 1.0 + 30.0
+            let cur = if s.page is .Some(p) { p.id.clone() } else { "" }
+            menu_at(mut v, "menu", x + 70.0, y, 240.0, st) { mut v =>
+                let n: u64 = 0
+                for p in s.pages {
+                    if p.id == cur || n >= 20 { continue }
+                    n += 1
+                    menu_item(mut v, "p${p.id}", "", ellipsize(mut v, p.title, sans(12.5), 200.0), false, false, st, Msg.InsertLink(p.title.clone()))
+                }
+                if n == 0 {
+                    v.row("none", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", "No other pages yet", st.t12_muted) }
+                }
+            }
+        }
+        .TaskBook => {
+            let (bx, _) = task_filter_xs(mut v, s)
+            menu_at(mut v, "menu", g.ws_x + bx, 108.0, 200.0, st) { mut v =>
+                menu_item(mut v, "all", "", "All Books", false, s.task_book is .None, st, Msg.TaskBook(.None))
+                for b in s.books {
+                    let on = s.task_book is .Some(cur) && cur == b.id
+                    menu_item(mut v, "b${b.id}", "", b.name, false, on, st, Msg.TaskBook(.Some(b.id.clone())))
+                }
+            }
+        }
+        .TaskPriority => {
+            let (_, px) = task_filter_xs(mut v, s)
+            let opts: [Option<sheaf.tasks.Priority>; 4] = [.None, .Some(.Critical), .Some(.High), .Some(.Low)]
+            menu_at(mut v, "menu", g.ws_x + px, 108.0, 160.0, st) { mut v =>
+                for k in 0..4 { menu_item(mut v, "p$k", "", priority_label(opts[k]), false, s.task_priority == opts[k], st, Msg.TaskPriority(opts[k])) }
+            }
+        }
+        // Drawn inside the settings modal.
+        .Theme => {}
+        .CodeTheme => {}
+    }
+}
+
+// ---------------------------------------------------------------- modals
+
+/// The modal's outer chrome: a frosted scrim that closes it, and a centred card.
+@inline
+priv fn modal_card(mut v: ui.View<Msg>, key: str, w: f32, g: Geo, st: St, body: |mut ui.View<Msg>| -> ()) {
+    v.col("scrim", ui.Box { w: .Fill, h: .Fill, style: st.scrim }) { mut v => v.on_click(Msg.CloseModal) }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("card", ui.Box { w: ui.Sizing.fixed(fmin(w, g.w - 40.0)), h: .Hug, max_h: g.h * 0.85, style: st.modal }) { mut v => body(mut v) }
+    }
+}
+
+priv fn modal_header(mut v: ui.View<Msg>, title: str, st: St) {
+    v.row("hd", ui.Box { w: .Fill, h: ui.Sizing.fixed(56.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        v.text("t", title, st.modal_title)
+        v.space()
+        icon_btn(mut v, "x", "xmark", st, false, Msg.CloseModal)
+    }
+    hrule(mut v, "hr", st.rule)
+}
+
+priv fn form_label(mut v: ui.View<Msg>, key: str, text: str, st: St) {
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(20.0), align: .Start }) { mut v => v.text("t", text, st.label) }
+}
+
+/// A full-width `<select class="text-input">` lookalike.
+priv fn select_input(mut v: ui.View<Msg>, key: str, label: str, st: St, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.editor), hover_border: .Some(st.p.accent), border_w: 1.0, border: .Some(st.p.strong) })
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 10.0, bottom: 0.0 }, style }) { mut v =>
+        v.on_click(move msg)
+        v.text("l", label, ts(mut v, sans(13.5), st.p.text))
+        v.space()
+        icon(mut v, "c", "chevron.down", 12.0, st.p.text)
+    }
+}
+
+/// A range slider from `lo` to `hi` at `value`; clicking the track sets the value.
+priv fn slider(mut v: ui.View<Msg>, key: str, lo: i64, hi: i64, value: i64, code: bool, w: f32, st: St) {
+    let frac = (value - lo).to_f32() / (hi - lo).to_f32()
+    // Chrome's own range input: a light rounded track, its accent-blue fill and thumb.
+    let blue = rgb(0x0075ffu32)
+    let track = v.style(ui.Style { radius: 999.0, bg: .Some(rgb(0xefefefu32)), border_w: 1.0, border: .Some(rgb(0xb2b2b2u32)) })
+    let fill = v.style(ui.Style { radius: 999.0, bg: .Some(blue) })
+    let knob = v.style(ui.Style { radius: 999.0, bg: .Some(blue) })
+    let inner = w - 16.0
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(22.0) }) { mut v =>
+        v.col("tr", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            v.stack("bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(8.0), style: track }) { mut v =>
+                v.row("f", ui.Box { w: ui.Sizing.fixed(fmax(8.0, inner * frac + 8.0)), h: .Fill, style: fill }) { mut _v => }
+            }
+        }
+        v.row("k", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: inner * frac, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("o", ui.Box { w: ui.Sizing.fixed(16.0), h: ui.Sizing.fixed(16.0), style: knob }) { mut _v => }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => {
+                let f = fmax(0.0, fmin(1.0, (e.x - 8.0) / inner))
+                ui.Reply.Send(Msg.FontSize { code, value: lo + (f * (hi - lo).to_f32() + 0.5).to_i64() })
+            }
+            _ => ui.Reply.Pass
+        }
+    }
+}
+
+priv fn theme_label(t: sheaf.Theme) -> str {
+    match t {
+        .System => "System Default"
+        .Light => "Light"
+        .Dark => "Dark"
+    }
+}
+
+pub const CODE_THEMES: [(str, str); 6] = [("auto", "Match App Theme (Auto)"), ("github-light", "GitHub Light"), ("one-dark", "One Dark"), ("dracula", "Dracula"), ("solarized-light", "Solarized Light"), ("solarized-dark", "Solarized Dark")]
+
+priv fn code_theme_label(id: str) -> str {
+    for t in CODE_THEMES { if t.0 == id { return t.1.clone() } }
+    "Match App Theme (Auto)"
+}
+
+pub fn draw_modal(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    match s.modal {
+        .None => {}
+        .Settings => draw_settings(s, mut v, st, g)
+        .Library => draw_library(s, mut v, st, g)
+        .Import => draw_import(s, mut v, st, g)
+        .Presentation => draw_presentation(s, mut v, st, g)
+    }
+}
+
+priv fn draw_settings(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    let w = fmin(480.0, g.w - 40.0)
+    let bw = w - 36.0
+    let file = "File: ${s.lib_path} (${(s.lib_size + 512) / 1024} KB)"
+    let file_lines = wrap_lines(mut v, file, sans(11.0), bw, 6)
+    let theme_y = 56.0 + 1.0 + 16.0 + 20.0 + 34.0 + 4.0 + 13.0 * file_lines.len().to_f32() + 12.0 + 20.0
+    let code_y = theme_y + 34.0 + 12.0 + 20.0
+    let plain = v.style(ui.Style { radius: 12.0, bg: .Some(st.p.surface), border_w: 1.0, border: .Some(st.p.border), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.45, overlay: true })
+    v.col("scrim", ui.Box { w: .Fill, h: .Fill, style: st.scrim }) { mut v => v.on_click(Msg.CloseModal) }
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.stack("card", ui.Box { w: ui.Sizing.fixed(w), h: .Hug, style: plain }) { mut v =>
+            v.col("c", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                modal_header(mut v, "Preferences & Appearance", st)
+                v.col("body", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(18.0, 16.0) }) { mut v =>
+                    form_label(mut v, "l1", "Active Library Name", st)
+                    v.row("name", ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+                        v.text_field("f", "Library name", s.lib_name_field, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(34.0), style: input_style(mut v, st.p, s.lib_name_field.value.is_empty()) }) { move ch => Msg.LibNameField(move ch) }
+                        v.on_key(.Enter, ui.Mods {}, Msg.SaveLibName)
+                        let style = v.style(ui.Style { radius: 5.0, bg: .Some(st.p.surface), hover_bg: .Some(st.p.hover), border_w: 1.0, border: .Some(st.p.strong) })
+                        v.row("save", ui.Box { w: .Hug, h: ui.Sizing.fixed(34.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+                            v.on_click(Msg.SaveLibName)
+                            v.text("l", "Save", st.btn_text)
+                        }
+                    }
+                    gap(mut v, "g1", 1.0, 4.0)
+                    for k in 0..file_lines.len() {
+                        v.row("f$k", ui.Box { w: .Fill, h: ui.Sizing.fixed(13.0), align: .Center }) { mut v => v.text("t", file_lines[k], st.t11_muted) }
+                    }
+                    gap(mut v, "g2", 1.0, 12.0)
+                    form_label(mut v, "l2", "App Theme", st)
+                    select_input(mut v, "theme", theme_label(s.settings.theme), st, Msg.OpenMenu(Menu.Theme))
+                    gap(mut v, "g3", 1.0, 12.0)
+                    form_label(mut v, "l3", "Code Editor Theme", st)
+                    select_input(mut v, "code", code_theme_label(s.settings.code_theme), st, Msg.OpenMenu(Menu.CodeTheme))
+                    gap(mut v, "g4", 1.0, 12.0)
+                    v.row("sizes", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                        let half = (bw - 12.0) * 0.5
+                        v.col("p", ui.Box { w: ui.Sizing.fixed(half), h: .Hug }) { mut v =>
+                            form_label(mut v, "l", "Prose Font Size (${s.settings.font_size}px)", st)
+                            slider(mut v, "s", 13, 20, s.settings.font_size, false, half, st)
+                        }
+                        v.col("c", ui.Box { w: ui.Sizing.fixed(half), h: .Hug }) { mut v =>
+                            form_label(mut v, "l", "Code Font Size (${s.settings.code_font_size}px)", st)
+                            slider(mut v, "s", 11, 18, s.settings.code_font_size, true, half, st)
+                        }
+                    }
+                    gap(mut v, "g5", 1.0, 18.0)
+                    // A flex row of the label's text and <code> items: only the leading text
+                    // shrinks, so it wraps into a narrow column as it did on the web.
+                    let fixed_w = 20.0 + v.measure_text("@done(...)", mono(13.0)) + v.measure_text("&", sans(13.0)) + v.measure_text("@cancelled(...)", mono(13.0)) + v.measure_text("timestamps", sans(13.0)) + 5.0 * 8.0
+                    let lead = wrap_lines(mut v, "PlainTasks: automatically add", sans(13.0), fmax(40.0, bw - fixed_w - 4.0), 4)
+                    v.row("auto", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.on_click(Msg.AutoTimestamp)
+                        v.row("cb", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 4.0, top: 0.0, right: 3.0, bottom: 0.0 } }) { mut v => checkbox(mut v, "c", s.settings.auto_timestamp, st) }
+                        let t = ts(mut v, sans(13.0), st.p.text)
+                        let code = ts(mut v, mono(13.0), st.p.text)
+                        v.col("a", ui.Box { w: ui.Sizing.fixed(fmax(40.0, bw - fixed_w)), h: .Hug }) { mut v =>
+                            for k in 0..lead.len() {
+                                v.row("l$k", ui.Box { w: .Fill, h: ui.Sizing.fixed(16.0), align: .Center }) { mut v => v.text("t", lead[k], t) }
+                            }
+                        }
+                        v.text("d", "@done(...)", code)
+                        v.text("b", "&", t)
+                        v.text("x", "@cancelled(...)", code)
+                        v.text("e", "timestamps", t)
+                    }
+                    gap(mut v, "g6", 1.0, 12.0)
+                }
+                hrule(mut v, "fr", st.rule)
+                v.row("foot", ui.Box { w: .Fill, h: ui.Sizing.fixed(54.0), align: .Center, justify: .End, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                    button(mut v, "done", "", "Done", 1u8, false, st, Msg.CloseModal)
+                }
+            }
+            if s.menu == Menu.Theme || s.menu == Menu.CodeTheme {
+                v.col("bd", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(Msg.CloseMenu) }
+                let y = (if s.menu == Menu.Theme { theme_y } else { code_y }) + 36.0
+                menu_at(mut v, "menu", 18.0, y, bw, st) { mut v =>
+                    if s.menu == Menu.Theme {
+                        let themes: [sheaf.Theme; 3] = [.System, .Light, .Dark]
+                        for k in 0..3 { menu_item(mut v, "t$k", "", theme_label(themes[k]), false, s.settings.theme == themes[k], st, Msg.SetTheme(themes[k])) }
+                    } else {
+                        for k in 0..CODE_THEMES.len() { menu_item(mut v, "c$k", "", CODE_THEMES[k].1, false, s.settings.code_theme == CODE_THEMES[k].0, st, Msg.SetCodeTheme(CODE_THEMES[k].0.clone())) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_library(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    modal_card(mut v, "library", 620.0, g, st) { mut v =>
+        v.row("hd", ui.Box { w: .Fill, h: ui.Sizing.fixed(60.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.row("logo", ui.Box { w: ui.Sizing.fixed(24.0), h: ui.Sizing.fixed(24.0), align: .Center, justify: .Center, style: st.logo }) { mut v =>
+                icon(mut v, "i", "cylinder.split.1x2", 14.0, rgb(0xffffffu32))
+            }
+            v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("t", "Sheaf Libraries", st.modal_title)
+                v.text("s", "Each library is a self-contained file (.sheaf)", st.t115_muted)
+            }
+            icon_btn(mut v, "x", "xmark", st, false, Msg.CloseModal)
+        }
+        hrule(mut v, "hr", st.rule)
+        v.col("body", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(18.0, 16.0) }) { mut v =>
+            if !s.settings.recent.is_empty() {
+                form_label(mut v, "rl", "Recent Libraries", st)
+                let fs = v.style(ui.Style { radius: 8.0, bg: .Some(st.p.editor), border_w: 1.0, border: .Some(st.p.border), clip_children: true })
+                v.scroll("recent", ui.Box { w: .Fill, h: .Hug, max_h: 140.0, style: fs }) { mut v =>
+                    for k in 0..s.settings.recent.len() {
+                        let r = s.settings.recent[k]
+                        let path = r.path.clone()
+                        let row = v.style(ui.Style { hover_bg: .Some(st.p.hover) })
+                        if k > 0 { hrule(mut v, "s$k", st.rule) }
+                        v.row("r$k", ui.Box { w: .Fill, h: ui.Sizing.fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: row }) { mut v =>
+                            v.on_click(Msg.OpenRecent(path.clone()))
+                            icon(mut v, "i", "cylinder.split.1x2", 14.0, st.p.accent)
+                            v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                v.row("n", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                    v.text("n", r.name, ts(mut v, semi(12.5), st.p.text))
+                                    if r.path == s.lib_path { v.text("o", "(Open)", ts(mut v, sans(11.0), st.p.accent)) }
+                                }
+                                v.text("p", ellipsize(mut v, r.path, sans(11.0), 520.0), st.t11_muted)
+                            }
+                        }
+                    }
+                }
+                gap(mut v, "g0", 1.0, 12.0)
+            }
+            v.row("seg", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(2.0), style: st.seg }) { mut v =>
+                let tabs: [(str, str); 2] = [("plus", "New Library"), ("folder", "Open Existing")]
+                for k in 0..2 {
+                    let on = s.library_tab == k
+                    v.row("t$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(24.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: if on { st.seg_btn_on } else { st.seg_btn } }) { mut v =>
+                        v.on_click(Msg.LibraryTab(k))
+                        icon(mut v, "i", tabs[k].0, 13.0, if on { st.p.text } else { st.p.text2 })
+                        v.text("l", tabs[k].1, ts(mut v, if on { semi(12.0) } else { medium(12.0) }, if on { st.p.text } else { st.p.text2 }))
+                    }
+                }
+            }
+            gap(mut v, "g1", 1.0, 14.0)
+            if s.library_tab == 0 {
+                form_label(mut v, "nl", "Library Name", st)
+                v.text_field("name", "Personal, Work, Research...", s.new_lib_name, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(34.0), style: input_style(mut v, st.p, s.new_lib_name.value.is_empty()) }) { move ch => Msg.NewLibName(move ch) }
+                v.on_key(.Enter, ui.Mods {}, Msg.SubmitLibrary)
+                gap(mut v, "g2", 1.0, 12.0)
+            }
+            form_label(mut v, "pl", "File Path", st)
+            v.text_field("path", if s.library_tab == 0 { "~/Documents/Sheaf/MyLibrary.sheaf (blank: from the name)" } else { "/path/to/MyLibrary.sheaf" }, s.library_path, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(34.0), style: input_style(mut v, st.p, s.library_path.value.is_empty()) }) { move ch => Msg.LibraryPath(move ch) }
+            v.on_key(.Enter, ui.Mods {}, Msg.SubmitLibrary)
+            gap(mut v, "g3", 1.0, 6.0)
+            v.text("hint", "A new path is created with the starter \"Getting Started\" book; an existing .sheaf file is opened as is.", ts(mut v, sans(12.0), st.p.muted))
+            gap(mut v, "g4", 1.0, 12.0)
+            hrule(mut v, "fr", st.rule)
+            v.row("foot", ui.Box { w: .Fill, h: ui.Sizing.fixed(42.0), gap: 8.0, align: .End, justify: .End }) { mut v =>
+                button(mut v, "cancel", "", "Cancel", 0u8, false, st, Msg.CloseModal)
+                button(mut v, "go", "", if s.library_tab == 0 { "Create & Open Library" } else { "Open Library" }, 1u8, false, st, Msg.SubmitLibrary)
+            }
+        }
+    }
+}
+
+priv fn draw_import(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    modal_card(mut v, "import", 620.0, g, st) { mut v =>
+        modal_header(mut v, "Import Quiver Library / Notebook / Note", st)
+        v.col("body", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(18.0, 16.0) }) { mut v =>
+            let lines = wrap_lines(mut v, "Select a .qvlibrary, .qvnotebook, or .qvnote folder. Notebooks become Sheaf Books, notes become Pages with all cells & tags, and embedded resources/ images/files are imported directly into the Sheaf library.", sans(13.0), fmin(620.0, g.w - 40.0) - 36.0, 6)
+            for k in 0..lines.len() {
+                v.row("p$k", ui.Box { w: .Fill, h: ui.Sizing.fixed(19.0), align: .Center }) { mut v => v.text("t", lines[k], st.t13_2) }
+            }
+            gap(mut v, "g0", 1.0, 13.0)
+            form_label(mut v, "l", "Quiver Bundle Path", st)
+            v.text_field("path", "/path/to/Quiver.qvlibrary", s.import_path, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(34.0), style: input_style(mut v, st.p, s.import_path.value.is_empty()) }) { move ch => Msg.ImportPath(move ch) }
+            v.on_key(.Enter, ui.Mods {}, Msg.Import)
+            gap(mut v, "g1", 1.0, 12.0)
+            hrule(mut v, "fr", st.rule)
+            v.row("foot", ui.Box { w: .Fill, h: ui.Sizing.fixed(42.0), gap: 8.0, align: .End, justify: .End }) { mut v =>
+                button(mut v, "close", "", "Close", 0u8, false, st, Msg.CloseModal)
+                button(mut v, "go", "square.and.arrow.up", "Import into Current Library", 1u8, false, st, Msg.Import)
+            }
+        }
+    }
+}
+
+priv fn draw_presentation(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
+    let .Some(page) = s.page else { return }
+    let full = v.style(ui.Style { bg: .Some(st.p.editor), overlay: true })
+    v.col("present", ui.Box { w: .Fill, h: .Fill, style: full }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: ui.Sizing.fixed(54.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: BRAND_X + 10.0, top: 0.0, right: 24.0, bottom: 0.0 }, style: st.toolbar }) { mut v =>
+            v.row("l", ui.Box { w: .Hug, h: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                v.text("t", page.title, ts(mut v, bold(15.0), st.p.text))
+                v.text("b", page.book_name, st.t12_muted)
+            }
+            v.row("r", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.row("seg", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(2.0), style: st.seg }) { mut v =>
+                    let tabs: [(str, str, bool); 2] = [("scroll", "Continuous", false), ("square.stack.3d.up", "Cell Slides", true)]
+                    for k in 0..2 {
+                        let on = s.present_slides == tabs[k].2
+                        v.row("t$k", ui.Box { w: .Hug, h: ui.Sizing.fixed(24.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: if on { st.seg_btn_on } else { st.seg_btn } }) { mut v =>
+                            v.on_click(Msg.PresentSlides(tabs[k].2))
+                            icon(mut v, "i", tabs[k].0, 13.0, if on { st.p.text } else { st.p.text2 })
+                            v.text("l", tabs[k].1, ts(mut v, if on { semi(12.0) } else { medium(12.0) }, if on { st.p.text } else { st.p.text2 }))
+                        }
+                    }
+                }
+                if s.present_slides {
+                    button(mut v, "prev", "chevron.left", "", 0u8, true, st, Msg.Slide(-1))
+                    v.text("n", "${s.slide + 1} / ${s.cells.len()}", st.t12_muted)
+                    button(mut v, "next", "chevron.right", "", 0u8, true, st, Msg.Slide(1))
+                }
+                button(mut v, "exit", "xmark", "Exit", 0u8, true, st, Msg.CloseModal)
+            }
+        }
+        hrule(mut v, "hr", st.rule)
+        v.scroll("stage", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 48.0, top: 44.0, right: 48.0, bottom: 80.0 } }) { mut v =>
+            let width = fmin(960.0, g.w - 96.0)
+            let big = St { prose: 18.0, ..st }
+            v.col("mid", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.col("content", ui.Box { w: ui.Sizing.fixed(width), h: .Hug }) { mut v =>
+                    if s.present_slides {
+                        if s.slide < s.cells.len() { preview_cell(s, mut v, s.slide, big, width) }
+                    } else {
+                        for i in 0..s.cells.len() { preview_cell(s, mut v, i, big, width) }
+                    }
+                }
+            }
+        }
+    }
+}

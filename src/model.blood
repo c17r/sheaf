@@ -1,0 +1,230 @@
+/// Library data types shared by the store, exporters and the UI.
+namespace sheaf
+
+@derive(Copy, Eq, Show)
+pub enum CellType { Text, Code, Markdown, Latex, Diagram, Todo }
+
+pub const CELL_TYPES: [CellType; 6] = [CellType.Markdown, CellType.Code, CellType.Todo, CellType.Text, CellType.Latex, CellType.Diagram]
+
+/// The name stored in the `cells.type` column.
+pub fn CellType.key(t: CellType) -> str {
+    match t {
+        .Text => "text"
+        .Code => "code"
+        .Markdown => "markdown"
+        .Latex => "latex"
+        .Diagram => "diagram"
+        .Todo => "todo"
+    }
+}
+
+pub fn CellType.label(t: CellType) -> str {
+    match t {
+        .Text => "Rich Text"
+        .Code => "Code"
+        .Markdown => "Markdown"
+        .Latex => "LaTeX"
+        .Diagram => "Diagram"
+        .Todo => "To Do"
+    }
+}
+
+/// Unknown names fall back to Markdown (as the Quiver importer does).
+pub fn CellType.parse(s: str) -> CellType {
+    match std.text.ascii_lower_str(s) {
+        "text" => .Text
+        "code" => .Code
+        "latex" => .Latex
+        "diagram" => .Diagram
+        "todo" => .Todo
+        _ => .Markdown
+    }
+}
+
+/// The `language` column a new cell of this type gets.
+pub fn CellType.default_language(t: CellType) -> str {
+    match t {
+        .Code => "javascript"
+        .Diagram => "mermaid"
+        _ => t.key()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SmartView { Inbox, Favorites, Recents, All, Tasks, Trash }
+
+pub fn SmartView.label(v: SmartView) -> str {
+    match v {
+        .Inbox => "Inbox"
+        .Favorites => "Favorites"
+        .Recents => "Recents"
+        .All => "All Pages"
+        .Tasks => "Tasks"
+        .Trash => "Trash"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortField { Updated, Created, Title }
+
+pub struct Book {
+    id: str
+    name: str
+    description: str = ""
+    icon: str = ""
+    sort_order: i64 = 0
+    is_inbox: bool = false
+    page_count: i64 = 0
+    created_at: i64 = 0
+    updated_at: i64 = 0
+}
+
+pub struct Cell {
+    id: str
+    page_id: str
+    kind: CellType
+    content: str = ""
+    language: str = ""
+    /// Raw JSON object, kept as written.
+    meta_json: str = "{}"
+    sort_order: i64 = 0
+    created_at: i64 = 0
+    updated_at: i64 = 0
+}
+
+pub struct PageSummary {
+    id: str
+    book_id: str
+    book_name: str = "Inbox"
+    title: str = "Untitled Page"
+    excerpt: str = ""
+    cell_types: Vec<CellType> = []
+    tags: Vec<str> = []
+    is_favorite: bool = false
+    is_trashed: bool = false
+    trashed_at: Option<i64> = .None
+    created_at: i64 = 0
+    updated_at: i64 = 0
+    last_viewed_at: i64 = 0
+}
+
+pub struct Page {
+    summary: PageSummary
+    cells: Vec<Cell> = []
+}
+
+pub struct TagInfo { id: str, name: str, page_count: i64 }
+
+pub struct LibraryInfo {
+    path: str
+    name: str
+    schema_version: i64 = 1
+    page_count: i64 = 0
+    book_count: i64 = 0
+    attachment_count: i64 = 0
+    size_bytes: u64 = 0
+}
+
+@derive(Copy)
+pub struct Counts {
+    inbox: i64 = 0
+    favorites: i64 = 0
+    recents: i64 = 0
+    all: i64 = 0
+    tasks: i64 = 0
+    trash: i64 = 0
+}
+
+pub fn Counts.of(c: Counts, v: SmartView) -> i64 {
+    match v {
+        .Inbox => c.inbox
+        .Favorites => c.favorites
+        .Recents => c.recents
+        .All => c.all
+        .Tasks => c.tasks
+        .Trash => c.trash
+    }
+}
+
+pub struct Attachment {
+    id: str
+    page_id: Option<str> = .None
+    filename: str
+    mime_type: str
+    size_bytes: i64
+    created_at: i64
+}
+
+/// A task line found in some To Do cell of the library.
+pub struct TaskItem {
+    page_id: str
+    page_title: str
+    book_id: str
+    book_name: str
+    cell_id: str
+    line: u64
+    status: sheaf.tasks.Status
+    text: str
+    raw: str
+    project_path: Vec<str> = []
+    tags: Vec<sheaf.tasks.Tag> = []
+    due_date: Option<str> = .None
+    is_overdue: bool = false
+    is_due_today: bool = false
+    priority: Option<sheaf.tasks.Priority> = .None
+    is_today: bool = false
+    in_archive: bool = false
+    updated_at: i64 = 0
+}
+
+pub struct PageFilter {
+    view: Option<SmartView> = .None
+    book_id: Option<str> = .None
+    tag: Option<str> = .None
+    search: str = ""
+    sort: Option<SortField> = .None
+    ascending: bool = false
+}
+
+pub struct TaskFilter {
+    /// `.None` lists every status.
+    status: Option<sheaf.tasks.Status> = .None
+    tag: Option<str> = .None
+    book_id: Option<str> = .None
+    priority: Option<sheaf.tasks.Priority> = .None
+    only_overdue: bool = false
+    only_today: bool = false
+    include_archive: bool = false
+    search: str = ""
+}
+
+pub struct NewCell {
+    kind: CellType
+    content: str = ""
+    language: Option<str> = .None
+    meta_json: str = "{}"
+}
+
+pub struct NewPage {
+    book_id: Option<str> = .None
+    title: str = ""
+    is_favorite: bool = false
+    tags: Vec<str> = []
+    cells: Vec<NewCell> = []
+    created_at: Option<i64> = .None
+    updated_at: Option<i64> = .None
+}
+
+pub struct PagePatch {
+    title: Option<str> = .None
+    book_id: Option<str> = .None
+    is_favorite: Option<bool> = .None
+    tags: Option<Vec<str>> = .None
+}
+
+pub struct CellPatch {
+    kind: Option<CellType> = .None
+    content: Option<str> = .None
+    language: Option<str> = .None
+    meta_json: Option<str> = .None
+}

@@ -1,0 +1,31 @@
+namespace sheaf.sql_tests
+
+test "sqlite round trip: text, ints, blobs, nulls and errors" {
+    provide { sheaf.Sql } {
+        let db = sheaf.Db.open(":memory:")?
+        defer db.close()
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, data BLOB, n INTEGER); CREATE INDEX i ON t(name);")?
+        let blob: Vec<u8> = [0, 1, 2, 255]
+        let changed = db.run("INSERT INTO t (name, data, n) VALUES (?, ?, ?)", [sheaf.text("héllo ☐"), sheaf.Val.Blob(move blob), sheaf.Val.Null])?
+        assert changed == 1
+        let rows = db.query("SELECT id, name, data, n FROM t WHERE name = ?", [sheaf.text("héllo ☐")])?
+        assert rows.len() == 1
+        assert rows.int(0, 0) == 1
+        assert rows.text(0, 1) == "héllo ☐"
+        assert rows.blob(0, 2).len() == 4 && rows.blob(0, 2)[3] == 255
+        assert rows.is_null(0, 3)
+        let bad = try { db.exec("SELECT * FROM missing")?; "" } catch { sheaf.SqlError { message, .. } => message }
+        assert bad.contains("missing")
+    }
+}
+
+test "sqlite has FTS5" {
+    provide { sheaf.Sql } {
+        let db = sheaf.Db.open(":memory:")?
+        defer db.close()
+        db.exec("CREATE VIRTUAL TABLE f USING fts5(id UNINDEXED, body, tokenize = 'unicode61')")?
+        let _ = db.run("INSERT INTO f (id, body) VALUES (?, ?)", [sheaf.text("a"), sheaf.text("All attachments live in BLOBs")])?
+        let rows = db.query("SELECT id FROM f WHERE f MATCH ?", [sheaf.text("\"blob\"*")])?
+        assert rows.len() == 1 && rows.text(0, 0) == "a"
+    }
+}

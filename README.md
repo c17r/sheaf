@@ -1,49 +1,103 @@
 # Sheaf
 
-A local, cross-platform programmer's notebook inspired by **Quiver**, backed by self-contained **SQLite** libraries (`.sheaf`) and featuring a **PlainTasks** To Do cell.
+A local programmer's notebook inspired by **Quiver**. It is a native desktop app written in
+[Blood](https://github.com/anomalyco/blood) and backed by self-contained **SQLite** libraries
+(`.sheaf`). It includes a **PlainTasks** To Do cell.
 
-## Quick Start
+There is no browser and no server: one binary draws its own window and reads and writes the
+library file directly through the system SQLite (WAL, FTS5).
 
-Requires **Node.js 22.5+** (uses built-in `node:sqlite`, zero native compilation required).
+## Build and run
+
+Requires Blood 0.0.19+ and the system `libsqlite3` (macOS has it; on Linux install the
+`libsqlite3-dev` package or your distribution's equivalent).
 
 ```bash
-pnpm install
+blood build -o bin/sheaf
 
-# Development (hot-reloading UI at http://localhost:5173 + API server at http://127.0.0.1:4173)
-pnpm dev
-
-# Production build & start (serves everything at http://127.0.0.1:4173)
-pnpm build
-pnpm start
-
-# Optional: pass a library file path directly on startup
-pnpm start /path/to/MyLibrary.sheaf
+bin/sheaf                       # reopen the last library, or create ~/Documents/Sheaf/Personal.sheaf
+bin/sheaf ~/Notes/Work.sheaf    # open (or create) a specific library
 ```
+
+Settings live in `~/.sheaf/config.json` (or `$SHEAF_CONFIG_DIR/config.json`). The file format
+matches the earlier TypeScript build, so existing settings, recent libraries and `.sheaf` files
+carry over unchanged.
 
 ## Features
 
-- **SQLite Library Storage:** Open, create, switch, and cleanly close `.sheaf` SQLite databases. Books, Pages, Cells, Tags, FTS5 full-text search index, and embedded Attachments (BLOBs) all live inside the single database file.
-- **6 Modular Cell Types:**
-  - **Rich Text** (WYSIWYG formatting, tables, paste/upload attachments into SQLite)
-  - **Code** (CodeMirror 6, 143 lazy-loaded languages with searchable picker, 5 selectable themes, copy button)
-  - **Markdown** (GFM, inline `$LaTeX$`, `[[Internal Page Links]]`, attachments, inline & split preview)
-  - **LaTeX** (KaTeX live display math rendering)
-  - **Diagram** (Mermaid flowcharts, sequence, state, ER diagrams with templates)
-  - **To Do (PlainTasks)** (full Sublime PlainTasks workflow)
-- **PlainTasks Shortcuts & Capabilities:**
-  - `⌘/Ctrl + Enter` or `⌘/Ctrl + I` — New task / convert line to task
-  - `⌘/Ctrl + D` — Toggle task done (`✔`) with `@done(YYYY-MM-DD HH:MM)`
-  - `Alt + C` (or `Ctrl + C` on macOS) — Toggle task cancelled (`✘`) with `@cancelled(...)`
-  - `⌘/Ctrl + Shift + A` — Archive done & cancelled tasks into `Archive:` with `@project(...)` breadcrumbs
-  - `d` then `Tab` — Insert `@due()` snippet
-  - Relative dates (`@due(+3)`, `@due(+2w)`, `@due(+1m)`, `@due(15)`, `@due(tomorrow)`) expand automatically
-  - Priority & status tag highlighting (`@critical`, `@high`, `@low`, `@today`, `@due(...)`), collapsible `Project:` headers, completion progress stats, in-cell `@tag` filtering, and clickable URLs (`⌘/Ctrl + Shift + U`)
-- **Library-Wide Tasks View:** Dedicated sidebar view aggregating open, `@today`, overdue, done, and cancelled tasks across the entire library, with inline toggling synced directly back to SQLite.
-- **Quiver Feature Set:** Inbox / Favorites / Recents / All Pages / Trash, Page-level Tags, SQLite FTS5 full-text search, Editor / Split / Preview modes, Presentation Mode (Continuous & Cell Slides), Internal page links, Quiver `.qvlibrary` / `.qvnotebook` / `.qvnote` importer, and Export to Markdown, Standalone HTML (with base64-inlined attachments), and Print/PDF.
+- **SQLite library storage:** books, pages, cells, tags, an FTS5 full-text index and embedded
+  attachments (BLOBs) all live in the single `.sheaf` file. Open, create and switch libraries
+  under Settings, or from the recent list.
+- **Six cell types:** Text, Code (with a language field), Markdown, LaTeX, Diagram and To Do.
+  Click a cell's type badge to change its type. ↑ ↓ reorder cells, + adds a cell below, ✕ deletes.
+- **Line editor:** each cell is edited line by line. Enter splits a line (keeping the indent in
+  Code and To Do cells). Backspace at the start of a line joins it to the line above, and Delete at
+  the end joins the next one. ↑ ↓ move between lines and cells, Tab and ⇧Tab indent and outdent,
+  and ⌘V pastes multi-line text. Every edit is saved immediately.
+- **PlainTasks (To Do cells):**
+  - `⌘↩` or `⌘I`: new task, or convert the line to a task
+  - `⌘D`: toggle done (`✔`) with `@done(YYYY-MM-DD HH:MM)`
+  - `⌥C` (or `⌃C` with no selection): toggle cancelled (`✘`) with `@cancelled(...)`
+  - `⌘⇧A`: archive done and cancelled tasks under `Archive:` with `@project(...)` breadcrumbs
+  - `⌘⇧U`: open the first link on the line
+  - `Tab` completes snippets (`t` → `@today`, `d` → `@due()`, `c` → `@critical`, …), else indents
+  - Relative dates (`@due(+3)`, `@due(+2w)`, `@due(+1m)`, `@due(15)`, `@due(tomorrow)`) expand
+    automatically
+  - Projects, notes and finished tasks are coloured. Each cell shows a pending/done count, and in
+    Preview you can filter lines by `@tag` and click a task to toggle it.
+- **Tasks view:** every task across the library (pending, all, or done), grouped by page. Toggle
+  tasks in place, or jump to the page.
+- **Quiver-style navigation:** Inbox, Favorites, Recents, All Pages, Trash, books and tags in the
+  sidebar. The page list has full-text search and sorts by updated, created or title. Pages can be
+  favorited, duplicated, trashed, restored or deleted permanently.
+- **Editor, Split and Preview modes** (`⌘1`, `⌘2`, `⌘3`). The preview draws everything natively:
+  GitHub-flavoured Markdown (tables, task lists, `[[page links]]`), syntax-highlighted code with the
+  editor themes (One Dark, GitHub Light, Dracula, Solarized), typeset LaTeX, and Mermaid flowcharts.
+  Presentation mode shows the whole page, or one cell at a time.
+- **Resizable panes:** drag the dividers between the sidebar, the page list and the workspace,
+  and between the editor and the preview in Split mode. Double-click a divider to reset it; with
+  a divider focused, ← → move it 16 points and Home resets it. Widths are kept in the settings
+  file (`paneLayout`), within the browser build's limits.
+- **Look:** the layout, palette, fonts (SF Pro and JetBrains Mono when installed, Menlo otherwise)
+  and light and dark themes follow the browser build closely.
+- **Attachments:** **Attach** (Markdown cells) and the photo button (Text cells) store any file
+  inside the library, and ⌘V does the same for files copied in the Finder or a copied screenshot.
+  Images show in the preview; clicking a file link opens it in its default app.
+- **Import and export:** import a Quiver `.qvlibrary`, `.qvnotebook` or `.qvnote` folder,
+  attachments included. Export a page to Markdown or to standalone HTML (attachments inlined as
+  base64), or a whole book to Markdown. Exports go to `~/Downloads`.
+
+Other shortcuts: `⌘N` new page, `⌘⇧T` Tasks view.
+
+### Differences from the browser build
+
+- **Editing:** cells are edited line by line rather than in CodeMirror or a WYSIWYG editor. Text
+  cells are edited as plain lines and saved back as simple paragraphs.
+- **Images from the web:** the preview shows attached images, but not images linked by URL
+  (`![](https://…)`); those show their alt text.
+- **Diagrams and math:** Mermaid flowcharts and LaTeX are drawn by a native approximation, not by
+  Mermaid or KaTeX, so complex diagrams and rare commands can look different.
+- **Other:** printing is replaced by **Export Book**. Library paths are typed rather than picked in
+  a file browser, and the settings sliders are set by clicking.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `src/main.blood` | Entry point: opens the library and runs the window |
+| `src/app.blood` | UI state, messages and the line editor |
+| `src/draw.blood`, `src/editor.blood`, `src/views.blood`, `src/prose.blood` | Drawing: sidebar and page list, editor and preview, other views and modals, Markdown/code/math/diagram rendering |
+| `src/look.blood` | Palettes, fonts and shared styles |
+| `src/store.blood`, `src/seed.blood`, `src/model.blood` | Library schema, queries and starter content |
+| `src/sql.blood`, `native/sheaf_sqlite.c` | Thin FFI binding to the system SQLite |
+| `src/attach.blood`, `src/native.blood`, `native/sheaf_mac.m` | Attachments: the open panel, pasteboard and image decoding (macOS; stubbed elsewhere) |
+| `src/tasks.blood` | PlainTasks parsing, toggling, archiving, dates and completion |
+| `src/export.blood`, `src/quiver.blood`, `src/render.blood` | Export, Quiver import, Markdown parsing for the preview |
+| `src/config.blood` | Settings file |
 
 ## Testing
 
 ```bash
-pnpm typecheck
-pnpm test
+blood test     # unit tests plus headless UI tests driving the real draw/update loop
+blood lint
 ```

@@ -1,0 +1,786 @@
+/// The library engine: one self-contained `.sheaf` SQLite file holding books, pages, cells,
+/// tags, an FTS5 search index and attachment BLOBs. The schema matches the earlier
+/// TypeScript build of Sheaf, so existing libraries open unchanged.
+namespace sheaf
+
+pub const SCHEMA_VERSION: i64 = 1
+
+/// An open library.
+pub struct Library {
+    db: Db
+    path: str
+}
+
+priv const SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS library_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS books (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      icon TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_inbox INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pages (
+      id TEXT PRIMARY KEY,
+      book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+      title TEXT NOT NULL DEFAULT 'Untitled Page',
+      is_favorite INTEGER NOT NULL DEFAULT 0,
+      is_trashed INTEGER NOT NULL DEFAULT 0,
+      trashed_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      last_viewed_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS cells (
+      id TEXT PRIMARY KEY,
+      page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+      type TEXT NOT NULL CHECK(type IN ('text', 'code', 'markdown', 'latex', 'diagram', 'todo')),
+      content TEXT NOT NULL DEFAULT '',
+      language TEXT NOT NULL DEFAULT 'javascript',
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tags (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS page_tags (
+      page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+      tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+      PRIMARY KEY (page_id, tag_id)
+    );
+    CREATE TABLE IF NOT EXISTS attachments (
+      id TEXT PRIMARY KEY,
+      page_id TEXT REFERENCES pages(id) ON DELETE SET NULL,
+      filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      data BLOB NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
+      page_id UNINDEXED,
+      title,
+      content,
+      tags,
+      tokenize = 'unicode61'
+    );
+    CREATE INDEX IF NOT EXISTS idx_pages_book_id ON pages(book_id);
+    CREATE INDEX IF NOT EXISTS idx_pages_updated_at ON pages(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_pages_last_viewed ON pages(last_viewed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cells_page_order ON cells(page_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_attachments_page ON attachments(page_id);
+    """
+
+// ---------------------------------------------------------------- helpers
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    "${digits[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${digits[(b % 16).to_u64()..(b % 16).to_u64() + 1]}"
+}
+
+/// A random (version 4) UUID.
+pub fn new_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => std.bytes.of_str("${std.sys.Clock.now()}0123456789abcdef") }
+    let out = ""
+    for i in 0..16u64 {
+        let b = bytes[i]
+        let v = if i == 6 { (b & 0x0f) | 0x40 } else if i == 8 { (b & 0x3f) | 0x80 } else { b }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        out.push(hex2(v))
+    }
+    out
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if sheaf.tasks.is_ws(b) {
+            pending = !out.is_empty()
+        } else {
+            if pending { out.push_byte(' '); pending = false }
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Tags become spaces, common entities are decoded and whitespace collapses.
+pub fn strip_html(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < html.len() {
+        let b = html.byte(i)
+        if b == '<' {
+            let j = i + 1
+            while j < html.len() && html.byte(j) != '>' { j += 1 }
+            if j < html.len() && j > i + 1 {
+                out.push_byte(' ')
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let t = std.text.replace(std.text.from_utf8_lossy(out.view_of()), "&nbsp;", " ")
+    let t2 = std.text.replace(t, "&lt;", "<")
+    let t3 = std.text.replace(t2, "&gt;", ">")
+    let t4 = std.text.replace(t3, "&quot;", "\"")
+    let t5 = std.text.replace(t4, "&#39;", "'")
+    collapse_ws(std.text.replace(t5, "&amp;", "&"))
+}
+
+/// The first `n` characters of `s` (UTF-8 safe).
+pub fn take_chars(s: str, n: u64) -> str {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if count == n { return s[0..i].clone() }
+        let c = std.text.decode_char(s, i)
+        i += c.len
+        count += 1
+    }
+    s.clone()
+}
+
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        i += c.len
+        count += 1
+    }
+    count
+}
+
+priv fn excerpt_of(kind: CellType, content: str) -> str {
+    let raw = if kind == CellType.Text { strip_html(content) } else { content.clone() }
+    let cleaned = collapse_ws(raw)
+    if char_count(cleaned) > 160 { "${take_chars(cleaned, 157)}..." } else { cleaned }
+}
+
+/// Builds the FTS5 query `"tok1"* "tok2"*` from free text.
+pub fn fts_query(input: str) -> Option<str> {
+    let parts: Vec<str> = []
+    let tok = std.bytes.Bytes.new()
+    for i in 0..input.len() + 1 {
+        let b: u8 = if i < input.len() { input.byte(i) } else { ' ' }
+        if sheaf.tasks.is_ws(b) {
+            if !tok.is_empty() {
+                parts.push("\"${std.text.from_utf8_lossy(tok.view_of())}\"*")
+                tok.clear()
+            }
+            continue
+        }
+        if b == '"' || b == '\'' || b == '*' || b == '^' || b == '(' || b == ')' || b == ':' || b == '-' { continue }
+        tok.push_byte(b)
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, " ")) }
+}
+
+priv fn base_name(path: str) -> str {
+    let p = path.clone()
+    let slash = std.text.rfind(p, "/") ?? std.u64.MAX
+    let file = if slash == std.u64.MAX { p } else { p[slash + 1..p.len()].clone() }
+    let dot = std.text.rfind(file, ".") ?? std.u64.MAX
+    if dot == std.u64.MAX || dot == 0 { file } else { file[0..dot].clone() }
+}
+
+// ---------------------------------------------------------------- open, close, info
+
+/// Opens (creating when missing) a library file, or `:memory:`.
+pub fn Library.open(path: str, name: Option<str>, seed: bool) -> Library
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let memory = path == ":memory:"
+    let existed = !memory && (std.sys.Fs.exists(path) ?? false)
+    if !memory {
+        let dir = std.path.parent(path) ?? ""
+        // A missing folder that cannot be made surfaces as the open error below.
+    if !dir.is_empty() { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false } }
+    }
+    let db = Db.open(path)?
+    let lib = Library { db, path: path.clone() }
+    try {
+        db.exec("PRAGMA foreign_keys = ON;")?
+        if !memory { db.exec("PRAGMA journal_mode = WAL;")? }
+        lib.init_schema(name)?
+        if (!existed || lib.count("SELECT COUNT(*) FROM books WHERE is_inbox = 0")? == 0) && seed {
+            if lib.count("SELECT COUNT(*) FROM pages")? == 0 { lib.seed_starter_content()? }
+        }
+    } catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    lib
+}
+
+pub fn Library.close(lib: Library) needs { Sql } {
+    if lib.path != ":memory:" {
+        // Best effort: SQLite checkpoints again on the next open.
+    let _ = try { lib.db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?; true } catch { SqlError { .. } => false }
+    }
+    lib.db.close()
+}
+
+priv fn Library.count(lib: Library, sql: str) -> i64 needs { Sql } fails { SqlError } {
+    lib.db.query(sql, [])?.scalar()
+}
+
+priv fn Library.init_schema(lib: Library, name: Option<str>) needs { Sql, std.sys.Clock } fails { SqlError } {
+    lib.db.exec(SCHEMA)?
+    let default_name = if name is .Some(n) && !n.is_empty() { n.clone() }
+        else if lib.path == ":memory:" { "Memory Library" }
+        else { base_name(lib.path) }
+    let ins = "INSERT OR IGNORE INTO library_meta (key, value) VALUES (?, ?)"
+    let _ = lib.db.run(ins, [text("app"), text("sheaf")])?
+    let _ = lib.db.run(ins, [text("schema_version"), text("$SCHEMA_VERSION")])?
+    let _ = lib.db.run(ins, [text("library_name"), text(default_name)])?
+    let _ = lib.db.run(ins, [text("created_at"), text("${now_ms()}")])?
+    if lib.db.query("SELECT id FROM books WHERE is_inbox = 1 LIMIT 1", [])?.is_empty() {
+        let now = now_ms()
+        let _ = lib.db.run("INSERT INTO books (id, name, description, icon, sort_order, is_inbox, created_at, updated_at) VALUES ('inbox', 'Inbox', 'Quick capture and unfiled pages', 'inbox', -1, 1, ?, ?)", [int(now), int(now)])?
+    }
+}
+
+pub fn Library.info(lib: Library) -> LibraryInfo needs { Sql, std.sys.Fs } fails { SqlError } {
+    let meta = lib.db.query("SELECT key, value FROM library_meta", [])?
+    let name = "Sheaf Library"
+    let version = SCHEMA_VERSION
+    for i in 0..meta.len() {
+        let k = meta.text(i, 0)
+        if k == "library_name" { name = meta.text(i, 1) }
+        if k == "schema_version" { version = std.num.parse_i64(meta.text(i, 1)) ?? SCHEMA_VERSION }
+    }
+    let size: u64 = if lib.path == ":memory:" { 0 } else { (std.sys.Fs.stat(lib.path) catch { std.sys.IoError { .. } => std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }).len }
+    LibraryInfo {
+        path: lib.path.clone()
+        name
+        schema_version: version
+        page_count: lib.count("SELECT COUNT(*) FROM pages WHERE is_trashed = 0")?
+        book_count: lib.count("SELECT COUNT(*) FROM books WHERE is_inbox = 0")?
+        attachment_count: lib.count("SELECT COUNT(*) FROM attachments")?
+        size_bytes: size
+    }
+}
+
+pub fn Library.set_name(lib: Library, name: str) needs { Sql } fails { SqlError } {
+    let n = std.text.trim(name)
+    let _ = lib.db.run("INSERT OR REPLACE INTO library_meta (key, value) VALUES (?, ?)", [text("library_name"), text(if n.is_empty() { "Sheaf Library" } else { n })])?
+}
+
+// ---------------------------------------------------------------- books
+
+pub fn Library.inbox_id(lib: Library) -> str needs { Sql } fails { SqlError } {
+    let r = lib.db.query("SELECT id FROM books WHERE is_inbox = 1 LIMIT 1", [])?
+    if r.is_empty() { "inbox" } else { r.text(0, 0) }
+}
+
+priv const BOOK_COLS: str = "b.id, b.name, b.description, b.icon, b.sort_order, b.is_inbox, b.created_at, b.updated_at, (SELECT COUNT(*) FROM pages p WHERE p.book_id = b.id AND p.is_trashed = 0)"
+
+priv fn book_at(r: Rows, i: u64) -> Book {
+    Book {
+        id: r.text(i, 0), name: r.text(i, 1), description: r.text(i, 2), icon: r.text(i, 3)
+        sort_order: r.int(i, 4), is_inbox: r.int(i, 5) != 0, created_at: r.int(i, 6), updated_at: r.int(i, 7)
+        page_count: r.int(i, 8)
+    }
+}
+
+pub fn Library.books(lib: Library) -> Vec<Book> needs { Sql } fails { SqlError } {
+    let r = lib.db.query("SELECT $BOOK_COLS FROM books b ORDER BY b.is_inbox DESC, b.sort_order ASC, b.name COLLATE NOCASE ASC", [])?
+    let out: Vec<Book> = []
+    for i in 0..r.len() { out.push(book_at(r, i)) }
+    out
+}
+
+pub fn Library.book(lib: Library, id: str) -> Option<Book> needs { Sql } fails { SqlError } {
+    let r = lib.db.query("SELECT $BOOK_COLS FROM books b WHERE b.id = ?", [text(id)])?
+    if r.is_empty() { .None } else { .Some(book_at(r, 0)) }
+}
+
+pub fn Library.create_book(lib: Library, name: str, description: str, icon: str) -> Book
+    needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let id = new_id()
+    let now = now_ms()
+    let max = lib.count("SELECT COALESCE(MAX(sort_order), -1) FROM books WHERE is_inbox = 0")?
+    let n = std.text.trim(name)
+    let _ = lib.db.run("INSERT INTO books (id, name, description, icon, sort_order, is_inbox, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+        [text(id), text(if n.is_empty() { "Untitled Book" } else { n }), text(description), text(icon), int(max + 1), int(now), int(now)])?
+    lib.book(id)? ?? Book { id, name: name.clone() }
+}
+
+pub fn Library.rename_book(lib: Library, id: str, name: str) needs { Sql, std.sys.Clock } fails { SqlError } {
+    let n = std.text.trim(name)
+    if n.is_empty() { return }
+    let _ = lib.db.run("UPDATE books SET name = ?, updated_at = ? WHERE id = ?", [text(n), int(now_ms()), text(id)])?
+}
+
+/// Deletes a book; its pages move to the Inbox and into the Trash, so nothing is lost.
+pub fn Library.delete_book(lib: Library, id: str) -> bool needs { Sql, std.sys.Clock } fails { SqlError } {
+    let .Some(b) = lib.book(id)? else { return false }
+    if b.is_inbox { return false }
+    let inbox = lib.inbox_id()?
+    let now = now_ms()
+    let _ = lib.db.run("UPDATE pages SET book_id = ?, is_trashed = 1, trashed_at = ?, updated_at = ? WHERE book_id = ?", [text(inbox), int(now), int(now), text(id)])?
+    let _ = lib.db.run("DELETE FROM books WHERE id = ?", [text(id)])?
+    true
+}
+
+// ---------------------------------------------------------------- full-text index
+
+pub fn Library.reindex_page(lib: Library, page_id: str) needs { Sql } fails { SqlError } {
+    let _ = lib.db.run("DELETE FROM pages_fts WHERE page_id = ?", [text(page_id)])?
+    let p = lib.db.query("SELECT id, title FROM pages WHERE id = ?", [text(page_id)])?
+    if p.is_empty() { return }
+    let cells = lib.db.query("SELECT type, content FROM cells WHERE page_id = ? ORDER BY sort_order ASC", [text(page_id)])?
+    let tags = lib.db.query("SELECT t.name FROM tags t JOIN page_tags pt ON pt.tag_id = t.id WHERE pt.page_id = ?", [text(page_id)])?
+    let content = ""
+    for i in 0..cells.len() {
+        if i > 0 { content.push("\n") }
+        let c = cells.text(i, 1)
+        content.push(if cells.text(i, 0) == "text" { strip_html(c) } else { c })
+    }
+    let tag_text = ""
+    for i in 0..tags.len() {
+        if i > 0 { tag_text.push(" ") }
+        tag_text.push(tags.text(i, 0))
+    }
+    let _ = lib.db.run("INSERT INTO pages_fts (page_id, title, content, tags) VALUES (?, ?, ?, ?)", [text(page_id), text(p.text(0, 1)), text(content), text(tag_text)])?
+}
+
+// ---------------------------------------------------------------- pages
+
+// Cells and tags ride along in one row per page, separated by control characters.
+priv const PAGE_COLS: str = """
+    p.id, p.book_id, b.name, p.title, p.is_favorite, p.is_trashed, p.trashed_at,
+    p.created_at, p.updated_at, p.last_viewed_at,
+    (SELECT group_concat(name, char(31)) FROM (SELECT t.name AS name FROM tags t JOIN page_tags pt ON pt.tag_id = t.id WHERE pt.page_id = p.id ORDER BY t.name COLLATE NOCASE ASC)),
+    (SELECT group_concat(type || char(31) || substr(content, 1, 2000), char(30)) FROM (SELECT type, content FROM cells WHERE page_id = p.id ORDER BY sort_order ASC))
+    """
+
+priv fn summary_at(r: Rows, i: u64) -> PageSummary {
+    let s = PageSummary {
+        id: r.text(i, 0), book_id: r.text(i, 1), book_name: r.text(i, 2), title: r.text(i, 3)
+        is_favorite: r.int(i, 4) != 0, is_trashed: r.int(i, 5) != 0
+        trashed_at: if r.is_null(i, 6) { .None } else { .Some(r.int(i, 6)) }
+        created_at: r.int(i, 7), updated_at: r.int(i, 8), last_viewed_at: r.int(i, 9)
+    }
+    let tags = r.text(i, 10)
+    if !tags.is_empty() { for t in tags.split("\x1f") { s.tags.push(t.clone()) } }
+    let cells = r.text(i, 11)
+    if !cells.is_empty() {
+        for c in cells.split("\x1e") {
+            let sep = c.find("\x1f") ?? c.len()
+            let kind = CellType.parse(c[0..sep].clone())
+            if !s.cell_types.contains(kind) { s.cell_types.push(kind) }
+            if s.excerpt.is_empty() && sep < c.len() { s.excerpt = excerpt_of(kind, c[sep + 1..c.len()].clone()) }
+        }
+    }
+    s
+}
+
+pub fn Library.list_pages(lib: Library, f: PageFilter) -> Vec<PageSummary> needs { Sql } fails { SqlError } {
+    let conds: Vec<str> = []
+    let params: Vec<Val> = []
+    conds.push(if f.view == .Some(SmartView.Trash) { "p.is_trashed = 1" } else { "p.is_trashed = 0" })
+    if f.view == .Some(SmartView.Inbox) { conds.push("b.is_inbox = 1") }
+    if f.view == .Some(SmartView.Favorites) { conds.push("p.is_favorite = 1") }
+    if f.book_id is .Some(b) { conds.push("p.book_id = ?"); params.push(text(b)) }
+    if f.tag is .Some(t) {
+        conds.push("EXISTS (SELECT 1 FROM page_tags pt JOIN tags t ON t.id = pt.tag_id WHERE pt.page_id = p.id AND t.name = ? COLLATE NOCASE)")
+        params.push(text(t))
+    }
+    let search = std.text.trim(f.search)
+    if !search.is_empty() {
+        if fts_query(search) is .Some(q) {
+            conds.push("p.id IN (SELECT page_id FROM pages_fts WHERE pages_fts MATCH ?)")
+            params.push(text(q))
+        } else {
+            conds.push("(p.title LIKE ? OR EXISTS (SELECT 1 FROM cells c WHERE c.page_id = p.id AND c.content LIKE ?))")
+            params.push(text("%$search%"))
+            params.push(text("%$search%"))
+        }
+    }
+    let dir = if f.ascending { "ASC" } else { "DESC" }
+    let order = match f.sort {
+        .Some(SortField.Created) => "p.created_at $dir"
+        .Some(SortField.Title) => "p.title COLLATE NOCASE $dir"
+        .Some(SortField.Updated) => "p.updated_at $dir"
+        .None => if f.view == .Some(SmartView.Recents) { "p.last_viewed_at DESC" } else { "p.updated_at $dir" }
+    }
+    let limit = if f.view == .Some(SmartView.Recents) { "LIMIT 30" } else { "" }
+    let sql = "SELECT $PAGE_COLS FROM pages p JOIN books b ON b.id = p.book_id WHERE ${std.text.join(conds, " AND ")} ORDER BY $order $limit"
+    let r = lib.db.query(sql, params)?
+    let out: Vec<PageSummary> = []
+    for i in 0..r.len() { out.push(summary_at(r, i)) }
+    out
+}
+
+priv fn cell_at(r: Rows, i: u64) -> Cell {
+    Cell {
+        id: r.text(i, 0), page_id: r.text(i, 1), kind: CellType.parse(r.text(i, 2)), content: r.text(i, 3)
+        language: r.text(i, 4), meta_json: r.text(i, 5), sort_order: r.int(i, 6), created_at: r.int(i, 7)
+        updated_at: r.int(i, 8)
+    }
+}
+
+priv const CELL_COLS: str = "id, page_id, type, content, language, meta_json, sort_order, created_at, updated_at"
+
+/// A page with its cells; `touch` records it as just viewed (for Recents).
+pub fn Library.page(lib: Library, id: str, touch: bool) -> Option<Page> needs { Sql, std.sys.Clock } fails { SqlError } {
+    if touch {
+        let _ = lib.db.run("UPDATE pages SET last_viewed_at = ? WHERE id = ?", [int(now_ms()), text(id)])?
+    }
+    let r = lib.db.query("SELECT $PAGE_COLS FROM pages p JOIN books b ON b.id = p.book_id WHERE p.id = ?", [text(id)])?
+    if r.is_empty() { return .None }
+    let page = Page { summary: summary_at(r, 0) }
+    let cr = lib.db.query("SELECT $CELL_COLS FROM cells WHERE page_id = ? ORDER BY sort_order ASC, created_at ASC", [text(id)])?
+    for i in 0..cr.len() { page.cells.push(cell_at(cr, i)) }
+    .Some(page)
+}
+
+pub fn Library.create_page(lib: Library, input: NewPage) -> Page
+    needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let id = new_id()
+    let now = now_ms()
+    let created = input.created_at ?? now
+    let updated = input.updated_at ?? now
+    let book = if input.book_id is .Some(b) && lib.book(b)? is .Some(_) { b.clone() } else { lib.inbox_id()? }
+    let title = std.text.trim(input.title)
+    let _ = lib.db.run("INSERT INTO pages (id, book_id, title, is_favorite, is_trashed, trashed_at, created_at, updated_at, last_viewed_at) VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?)",
+        [text(id), text(book), text(if title.is_empty() { "Untitled Page" } else { title }), int(if input.is_favorite { 1 } else { 0 }), int(created), int(updated), int(now)])?
+    let cells: Vec<NewCell> = if input.cells.is_empty() { [NewCell { kind: .Markdown, language: .Some("markdown") }] } else { input.cells.clone() }
+    for i in 0..cells.len() {
+        let c = cells[i].clone()
+        let lang = c.language ?? (match c.kind { .Code => "javascript", .Diagram => "mermaid", _ => "" })
+        let _ = lib.db.run("INSERT INTO cells (id, page_id, type, content, language, meta_json, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [text(new_id()), text(id), text(c.kind.key()), text(c.content), text(lang), text(c.meta_json), int(i.to_i64()), int(created), int(updated)])?
+    }
+    if !input.tags.is_empty() { let _ = lib.set_page_tags(id, input.tags, false)? }
+    lib.reindex_page(id)?
+    lib.page(id, false)? ?? Page { summary: PageSummary { id, book_id: book } }
+}
+
+pub fn Library.update_page(lib: Library, id: str, patch: PagePatch) -> Option<Page>
+    needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let .Some(cur) = lib.page(id, false)? else { return .None }
+    let book = if patch.book_id is .Some(b) && lib.book(b)? is .Some(_) { b.clone() } else { cur.summary.book_id.clone() }
+    let fav = patch.is_favorite ?? cur.summary.is_favorite
+    let title = patch.title ?? cur.summary.title.clone()
+    let _ = lib.db.run("UPDATE pages SET title = ?, book_id = ?, is_favorite = ?, updated_at = ? WHERE id = ?",
+        [text(title), text(book), int(if fav { 1 } else { 0 }), int(now_ms()), text(id)])?
+    if patch.tags is .Some(t) { let _ = lib.set_page_tags(id, t, false)? }
+    lib.reindex_page(id)?
+    lib.page(id, false)?
+}
+
+pub fn Library.duplicate_page(lib: Library, id: str) -> Option<Page> needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let .Some(src) = lib.page(id, false)? else { return .None }
+    let cells: Vec<NewCell> = []
+    for c in src.cells { cells.push(NewCell { kind: c.kind, content: c.content.clone(), language: .Some(c.language.clone()), meta_json: c.meta_json.clone() }) }
+    .Some(lib.create_page(NewPage {
+        book_id: .Some(src.summary.book_id.clone()), title: "${src.summary.title} (Copy)"
+        tags: src.summary.tags.clone(), cells
+    })?)
+}
+
+pub fn Library.trash_page(lib: Library, id: str) -> bool needs { Sql, std.sys.Clock } fails { SqlError } {
+    let now = now_ms()
+    lib.db.run("UPDATE pages SET is_trashed = 1, trashed_at = ?, updated_at = ? WHERE id = ?", [int(now), int(now), text(id)])? > 0
+}
+
+pub fn Library.restore_page(lib: Library, id: str) -> bool needs { Sql, std.sys.Clock } fails { SqlError } {
+    lib.db.run("UPDATE pages SET is_trashed = 0, trashed_at = NULL, updated_at = ? WHERE id = ?", [int(now_ms()), text(id)])? > 0
+}
+
+pub fn Library.delete_page(lib: Library, id: str) -> bool needs { Sql } fails { SqlError } {
+    let _ = lib.db.run("DELETE FROM pages_fts WHERE page_id = ?", [text(id)])?
+    let _ = lib.db.run("DELETE FROM attachments WHERE page_id = ?", [text(id)])?
+    let n = lib.db.run("DELETE FROM pages WHERE id = ?", [text(id)])?
+    lib.prune_tags()?
+    n > 0
+}
+
+pub fn Library.empty_trash(lib: Library) -> u64 needs { Sql } fails { SqlError } {
+    let r = lib.db.query("SELECT id FROM pages WHERE is_trashed = 1", [])?
+    for i in 0..r.len() { let _ = lib.delete_page(r.text(i, 0))? }
+    r.len()
+}
+
+// ---------------------------------------------------------------- cells
+
+priv fn Library.touch_page(lib: Library, page_id: str) needs { Sql, std.sys.Clock } fails { SqlError } {
+    let _ = lib.db.run("UPDATE pages SET updated_at = ? WHERE id = ?", [int(now_ms()), text(page_id)])?
+}
+
+/// Inserts a cell at `at` (clamped; `.None` appends).
+pub fn Library.create_cell(lib: Library, page_id: str, c: NewCell, at: Option<u64>) -> Option<Cell>
+    needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    if lib.db.query("SELECT 1 FROM pages WHERE id = ?", [text(page_id)])?.is_empty() { return .None }
+    let n = lib.count("SELECT COUNT(*) FROM cells WHERE page_id = '${std.text.replace(page_id, "'", "''")}'")?.to_u64()
+    let pos = std.num.min(at ?? n, n)
+    let _ = lib.db.run("UPDATE cells SET sort_order = sort_order + 1 WHERE page_id = ? AND sort_order >= ?", [text(page_id), int(pos.to_i64())])?
+    let id = new_id()
+    let now = now_ms()
+    let lang = c.language ?? c.kind.default_language()
+    let _ = lib.db.run("INSERT INTO cells (id, page_id, type, content, language, meta_json, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [text(id), text(page_id), text(c.kind.key()), text(c.content), text(lang), text(c.meta_json), int(pos.to_i64()), int(now), int(now)])?
+    lib.touch_page(page_id)?
+    lib.reindex_page(page_id)?
+    lib.cell(id)?
+}
+
+pub fn Library.cell(lib: Library, id: str) -> Option<Cell> needs { Sql } fails { SqlError } {
+    let r = lib.db.query("SELECT $CELL_COLS FROM cells WHERE id = ?", [text(id)])?
+    if r.is_empty() { .None } else { .Some(cell_at(r, 0)) }
+}
+
+pub fn Library.update_cell(lib: Library, id: str, patch: CellPatch) -> Option<Cell> needs { Sql, std.sys.Clock } fails { SqlError } {
+    let .Some(cur) = lib.cell(id)? else { return .None }
+    let kind = patch.kind ?? cur.kind
+    let content = patch.content ?? cur.content.clone()
+    let language = patch.language ?? cur.language.clone()
+    let meta = patch.meta_json ?? cur.meta_json.clone()
+    let now = now_ms()
+    let _ = lib.db.run("UPDATE cells SET type = ?, content = ?, language = ?, meta_json = ?, updated_at = ? WHERE id = ?",
+        [text(kind.key()), text(content), text(language), text(meta), int(now), text(id)])?
+    lib.touch_page(cur.page_id)?
+    lib.reindex_page(cur.page_id)?
+    lib.cell(id)?
+}
+
+pub fn Library.delete_cell(lib: Library, id: str) -> bool needs { Sql, std.sys.Clock } fails { SqlError } {
+    let .Some(cur) = lib.cell(id)? else { return false }
+    let _ = lib.db.run("DELETE FROM cells WHERE id = ?", [text(id)])?
+    let rest = lib.db.query("SELECT id FROM cells WHERE page_id = ? ORDER BY sort_order ASC", [text(cur.page_id)])?
+    for i in 0..rest.len() {
+        let _ = lib.db.run("UPDATE cells SET sort_order = ? WHERE id = ?", [int(i.to_i64()), text(rest.text(i, 0))])?
+    }
+    lib.touch_page(cur.page_id)?
+    lib.reindex_page(cur.page_id)?
+    true
+}
+
+pub fn Library.reorder_cells(lib: Library, page_id: str, ids: [str]) -> Option<Page> needs { Sql, std.sys.Clock } fails { SqlError } {
+    if lib.db.query("SELECT 1 FROM pages WHERE id = ?", [text(page_id)])?.is_empty() { return .None }
+    for i in 0..ids.len() {
+        let _ = lib.db.run("UPDATE cells SET sort_order = ? WHERE id = ? AND page_id = ?", [int(i.to_i64()), text(ids[i]), text(page_id)])?
+    }
+    lib.touch_page(page_id)?
+    lib.reindex_page(page_id)?
+    lib.page(page_id, false)?
+}
+
+// ---------------------------------------------------------------- tags
+
+pub fn Library.tags(lib: Library) -> Vec<TagInfo> needs { Sql } fails { SqlError } {
+    let r = lib.db.query("""
+        SELECT t.id, t.name, COUNT(CASE WHEN p.is_trashed = 0 THEN 1 END) AS page_count
+        FROM tags t
+        LEFT JOIN page_tags pt ON pt.tag_id = t.id
+        LEFT JOIN pages p ON p.id = pt.page_id
+        GROUP BY t.id
+        HAVING page_count > 0
+        ORDER BY page_count DESC, t.name COLLATE NOCASE ASC
+        """, [])?
+    let out: Vec<TagInfo> = []
+    for i in 0..r.len() { out.push(TagInfo { id: r.text(i, 0), name: r.text(i, 1), page_count: r.int(i, 2) }) }
+    out
+}
+
+/// Replaces a page's tags (trimmed, deduplicated, case-insensitive) and returns them.
+pub fn Library.set_page_tags(lib: Library, page_id: str, raw: [str], reindex: bool) -> Vec<str>
+    needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let names: Vec<str> = []
+    for t in raw {
+        let n = std.text.trim(t)
+        if !n.is_empty() && !names.contains(n) { names.push(n) }
+    }
+    let _ = lib.db.run("DELETE FROM page_tags WHERE page_id = ?", [text(page_id)])?
+    let now = now_ms()
+    for n in names {
+        let found = lib.db.query("SELECT id FROM tags WHERE name = ? COLLATE NOCASE", [text(n)])?
+        let tag_id = if found.is_empty() {
+            let fresh = new_id()
+            let _ = lib.db.run("INSERT INTO tags (id, name, created_at) VALUES (?, ?, ?)", [text(fresh), text(n), int(now)])?
+            fresh
+        } else { found.text(0, 0) }
+        let _ = lib.db.run("INSERT OR IGNORE INTO page_tags (page_id, tag_id) VALUES (?, ?)", [text(page_id), text(tag_id)])?
+    }
+    lib.prune_tags()?
+    if reindex {
+        lib.touch_page(page_id)?
+        lib.reindex_page(page_id)?
+    }
+    names
+}
+
+priv fn Library.prune_tags(lib: Library) needs { Sql } fails { SqlError } {
+    lib.db.exec("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM page_tags)")?
+}
+
+// ---------------------------------------------------------------- attachments
+
+pub fn Library.create_attachment(lib: Library, page_id: Option<str>, filename: str, mime: str, data: [u8]) -> Attachment
+    needs { Sql, std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let id = new_id()
+    let now = now_ms()
+    let name = if filename.is_empty() { "attachment" } else { filename.clone() }
+    let kind = if mime.is_empty() { "application/octet-stream" } else { mime.clone() }
+    let page: Val = if page_id is .Some(p) { text(p) } else { Val.Null }
+    let _ = lib.db.run("INSERT INTO attachments (id, page_id, filename, mime_type, size_bytes, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [text(id), move page, text(name), text(kind), int(data.len().to_i64()), Val.Blob(data.to_vec()), int(now)])?
+    Attachment { id, page_id: page_id.clone(), filename: name, mime_type: kind, size_bytes: data.len().to_i64(), created_at: now }
+}
+
+/// An attachment's metadata and bytes.
+pub fn Library.attachment(lib: Library, id: str) -> Option<(Attachment, Vec<u8>)> needs { Sql } fails { SqlError } {
+    let r = lib.db.query("SELECT id, page_id, filename, mime_type, size_bytes, created_at, data FROM attachments WHERE id = ?", [text(id)])?
+    if r.is_empty() { return .None }
+    let a = Attachment {
+        id: r.text(0, 0), page_id: if r.is_null(0, 1) { .None } else { .Some(r.text(0, 1)) }
+        filename: r.text(0, 2), mime_type: r.text(0, 3), size_bytes: r.int(0, 4), created_at: r.int(0, 5)
+    }
+    .Some((a, r.blob(0, 6)))
+}
+
+pub fn Library.attachments(lib: Library, page_id: Option<str>) -> Vec<Attachment> needs { Sql } fails { SqlError } {
+    let cols = "SELECT id, page_id, filename, mime_type, size_bytes, created_at FROM attachments"
+    let r = if page_id is .Some(p) {
+        lib.db.query("$cols WHERE page_id = ? ORDER BY created_at DESC", [text(p)])?
+    } else {
+        lib.db.query("$cols ORDER BY created_at DESC", [])?
+    }
+    let out: Vec<Attachment> = []
+    for i in 0..r.len() {
+        out.push(Attachment {
+            id: r.text(i, 0), page_id: if r.is_null(i, 1) { .None } else { .Some(r.text(i, 1)) }
+            filename: r.text(i, 2), mime_type: r.text(i, 3), size_bytes: r.int(i, 4), created_at: r.int(i, 5)
+        })
+    }
+    out
+}
+
+pub fn Library.delete_attachment(lib: Library, id: str) -> bool needs { Sql } fails { SqlError } {
+    lib.db.run("DELETE FROM attachments WHERE id = ?", [text(id)])? > 0
+}
+
+// ---------------------------------------------------------------- library-wide tasks
+
+priv fn priority_rank(p: Option<sheaf.tasks.Priority>) -> u64 {
+    match p {
+        .Some(sheaf.tasks.Priority.Critical) => 0
+        .Some(sheaf.tasks.Priority.High) => 1
+        .Some(sheaf.tasks.Priority.Low) => 3
+        .None => 2
+    }
+}
+
+priv fn status_rank(s: sheaf.tasks.Status) -> u64 {
+    match s {
+        .Pending => 0
+        .Done => 1
+        .Cancelled => 2
+    }
+}
+
+priv fn task_order(a: TaskItem, b: TaskItem) -> Ordering {
+    let sa = status_rank(a.status)
+    let sb = status_rank(b.status)
+    if sa != sb { return sa.cmp(sb) }
+    if a.is_overdue != b.is_overdue { return if a.is_overdue { Ordering.Less } else { Ordering.Greater } }
+    let pa = priority_rank(a.priority)
+    let pb = priority_rank(b.priority)
+    if pa != pb { return pa.cmp(pb) }
+    match (a.due_date, b.due_date) {
+        (.Some(x), .Some(y)) => { if x != y { return std.text.cmp(x, y) } }
+        (.Some(_), .None) => { return Ordering.Less }
+        (.None, .Some(_)) => { return Ordering.Greater }
+        _ => ()
+    }
+    b.updated_at.cmp(a.updated_at)
+}
+
+pub fn Library.tasks(lib: Library, f: TaskFilter, now: sheaf.tasks.Moment) -> Vec<TaskItem> needs { Sql } fails { SqlError } {
+    let r = lib.db.query("""
+        SELECT c.id, c.content, c.updated_at, p.id, p.title, p.book_id, b.name
+        FROM cells c
+        JOIN pages p ON p.id = c.page_id
+        JOIN books b ON b.id = p.book_id
+        WHERE c.type = 'todo' AND p.is_trashed = 0
+        ORDER BY p.updated_at DESC, c.sort_order ASC
+        """, [])?
+    let out: Vec<TaskItem> = []
+    let search = std.text.lower(std.text.trim(f.search))
+    let tag = if f.tag is .Some(t) { std.text.lower(std.text.trim(t)) } else { "" }
+    for i in 0..r.len() {
+        if f.book_id is .Some(b) && r.text(i, 5) != b { continue }
+        let title = r.text(i, 4)
+        for line in sheaf.tasks.parse(r.text(i, 1), now) {
+            if line.kind != sheaf.tasks.Kind.Task { continue }
+            let .Some(status) = line.status else { continue }
+            if !f.include_archive && line.in_archive { continue }
+            if f.status is .Some(want) && want != status { continue }
+            if f.only_overdue && !line.is_overdue { continue }
+            if f.only_today && !line.is_today { continue }
+            if f.priority is .Some(_) && line.priority != f.priority { continue }
+            if !tag.is_empty() {
+                let hit = false
+                for t in line.tags { if t.name == tag { hit = true } }
+                if !hit { continue }
+            }
+            if !search.is_empty() {
+                let hay = std.text.lower("${line.text} $title ${std.text.join(line.project_path, " ")}")
+                if !hay.contains(search) { continue }
+            }
+            out.push(TaskItem {
+                page_id: r.text(i, 3), page_title: title.clone(), book_id: r.text(i, 5), book_name: r.text(i, 6)
+                cell_id: r.text(i, 0), line: line.index, status, text: line.text.clone(), raw: line.raw.clone()
+                project_path: line.project_path.clone(), tags: line.tags.clone(), due_date: line.due_date.clone()
+                is_overdue: line.is_overdue, is_due_today: line.is_due_today, priority: line.priority
+                is_today: line.is_today, in_archive: line.in_archive, updated_at: r.int(i, 2)
+            })
+        }
+    }
+    out.sort_by { a, b => task_order(a, b) }
+    out
+}
+
+/// Toggles one task line of a To Do cell (done, or cancelled when `cancel`).
+pub fn Library.toggle_task(lib: Library, cell_id: str, line: u64, cancel: bool, auto_timestamp: bool, now: sheaf.tasks.Moment) -> Option<Cell>
+    needs { Sql, std.sys.Clock } fails { SqlError } {
+    let .Some(c) = lib.cell(cell_id)? else { return .None }
+    if c.kind != CellType.Todo { return .None }
+    let o = sheaf.tasks.ToggleOptions { auto_timestamp, now }
+    let next = if cancel { sheaf.tasks.toggle_cancelled(c.content, line, o) } else { sheaf.tasks.toggle_done(c.content, line, o) }
+    lib.update_cell(cell_id, CellPatch { content: .Some(next) })?
+}
+
+pub fn Library.counts(lib: Library, now: sheaf.tasks.Moment) -> Counts needs { Sql } fails { SqlError } {
+    let all = lib.count("SELECT COUNT(*) FROM pages WHERE is_trashed = 0")?
+    Counts {
+        inbox: lib.count("SELECT COUNT(*) FROM pages p JOIN books b ON b.id = p.book_id WHERE b.is_inbox = 1 AND p.is_trashed = 0")?
+        favorites: lib.count("SELECT COUNT(*) FROM pages WHERE is_favorite = 1 AND is_trashed = 0")?
+        recents: std.num.min(all, 30)
+        all
+        tasks: lib.tasks(TaskFilter { status: .Some(sheaf.tasks.Status.Pending) }, now)?.len().to_i64()
+        trash: lib.count("SELECT COUNT(*) FROM pages WHERE is_trashed = 1")?
+    }
+}
