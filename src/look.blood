@@ -17,7 +17,7 @@ pub fn code_family() -> str needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     let dirs = [std.path.join(home, "Library/Fonts"), "/Library/Fonts"]
     for d in dirs {
-        if (std.sys.Fs.exists(std.path.join(d.clone(), "JetBrainsMono[wght].ttf")) ?? false) || (std.sys.Fs.exists(std.path.join(d.clone(), "JetBrainsMono-Regular.ttf")) ?? false) {
+        if (std.sys.Fs.exists(std.path.join(d, "JetBrainsMono[wght].ttf")) ?? false) || (std.sys.Fs.exists(std.path.join(d, "JetBrainsMono-Regular.ttf")) ?? false) {
             return "JetBrains Mono"
         }
     }
@@ -25,6 +25,7 @@ pub fn code_family() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 pub fn extra_fonts() -> Vec<(u8, str, u8)> needs { std.sys.Fs, std.sys.Env } {
+    if !std.os.macos() { return linux_fonts() }
     let fam = code_family()
     let it = if fam == "Menlo" { "Menlo-Italic" } else { "JetBrainsMono-Italic" }
     [
@@ -423,9 +424,28 @@ pub fn styles(mut v: ui.View<Msg>, s: State) -> St {
 
 // ---------------------------------------------------------------- small building blocks
 
-/// An SF Symbol `name` in a `box_pt` square, tinted `color`.
+/// An SF Symbol `name` in a `box_pt` square, tinted `color`. Linux has no SF Symbols, so it draws
+/// a stand-in character (`linux_glyph`) instead.
 pub fn icon(mut v: ui.View<Msg>, key: str, name: str, box_pt: f32, color: ui.Color) {
+    if !std.os.macos() {
+        if linux_glyph(name) is .Some((g, face)) {
+            let pt = if g == "</>" { box_pt * 0.62 } else { box_pt * 0.86 }
+            let style = ts(mut v, ui.Font.sized(pt, face), color)
+            v.row(key, ui.Box { w: ui.Sizing.fixed(box_pt), h: ui.Sizing.fixed(box_pt), align: .Center, justify: .Center }) { mut v =>
+                v.text("g", g, style)
+            }
+            return
+        }
+    }
     v.icon(key, name, ui.Size { w: box_pt, h: box_pt }, ui.IconSpec { pt_size: box_pt * 0.86, tint: .Color { color } })
+}
+
+/// A shortcut hint written with macOS keys, as this platform names them: Linux and Windows press
+/// Ctrl for ⌘ (so Ctrl+C there is Copy, and only Alt+C cancels a task).
+pub fn key_label(mac: str) -> str {
+    if std.os.macos() { return mac.clone() }
+    let t = std.text.replace(mac, "Alt+C / Ctrl+C", "Alt+C")
+    std.text.replace(std.text.replace(t, "⌘+", "Ctrl+"), "⌘", "Ctrl+")
 }
 
 /// A 1-point horizontal rule.

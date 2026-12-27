@@ -281,15 +281,13 @@ priv fn match_task(raw: str) -> Option<(Status, str)> {
     ]
     let len: u64 = 0
     let status = Status.Pending
-    let found = false
-    for m in markers {
+    let found = for m in markers {
         if has_at(raw, i, m.0) {
             len = m.0.len()
             status = m.1
-            found = true
-            break
+            break true
         }
-    }
+    } else { false }
     // `[\s]` also accepts a tab inside the brackets.
     if !found && has_at(raw, i, "[") && i + 2 < raw.len() && is_ws(raw.byte(i + 1)) && raw.byte(i + 2) == ']' {
         len = 3
@@ -577,8 +575,7 @@ pub fn expand_dates(content: str, now: Moment) -> str {
     while i < content.len() {
         if content.byte(i) == '@' {
             let names: [str; 3] = ["due", "started", "created"]
-            let hit = false
-            for name in names {
+            let hit = for name in names {
                 let p = i + 1 + name.len()
                 if has_at_ci(content, i + 1, name) && p < content.len() && content.byte(p) == '(' {
                     let k = p + 1
@@ -591,11 +588,10 @@ pub fn expand_dates(content: str, now: Moment) -> str {
                             copied = k + 1
                         }
                         i = k + 1
-                        hit = true
-                        break
+                        break true
                     }
                 }
-            }
+            } else { false }
             if hit { continue }
         }
         i += 1
@@ -1082,10 +1078,9 @@ pub fn filter_by_tags(lines: [Line], active: [str]) -> Vec<bool> {
             continue
         }
         if line.kind == Kind.Task {
-            let all = true
-            for w in active {
-                if !has_tag(line.tags, std.text.ascii_lower_str(w)) { all = false; break }
-            }
+            let all = for w in active {
+                if !has_tag(line.tags, std.text.ascii_lower_str(w)) { break false }
+            } else { true }
             if all {
                 vis[i] = true
                 for p in stack { vis[p.0] = true }

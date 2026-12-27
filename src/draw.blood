@@ -348,7 +348,11 @@ priv fn search_box(mut v: ui.View<Msg>, key: str, placeholder: str, field: ui.Te
         v.text_field("f", placeholder, field, ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(28.0), style }) { move ch => send(move ch) }
         v.row("i", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             // Lucide's search glyph is larger and heavier than the SF Symbol at the same box.
-            v.icon("g", "magnifyingglass", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { pt_size: 13.5, weight: 1u8, tint: .Color { color: st.p.faint } })
+            if std.os.macos() {
+                v.icon("g", "magnifyingglass", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { pt_size: 13.5, weight: 1u8, tint: .Color { color: st.p.faint } })
+            } else {
+                icon(mut v, "g", "magnifyingglass", 14.0, st.p.faint)
+            }
         }
     }
 }
@@ -373,15 +377,16 @@ priv fn pt_chip(mut v: ui.View<Msg>, key: str, label: str, name: str, size: f32,
 
 // ---------------------------------------------------------------- sidebar
 
-priv fn side_item(mut v: ui.View<Msg>, key: str, glyph: str, label: str, count: str, on: bool, st: St, move msg: Msg) {
+/// A sidebar row; a zero `count` shows no badge.
+priv fn side_item(mut v: ui.View<Msg>, key: str, glyph: str, label: str, count: u64, on: bool, st: St, move msg: Msg) {
     v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: if on { st.item_on } else { st.item } }) { mut v =>
         v.on_click(move msg)
         icon(mut v, "i", glyph, 15.0, if on { st.p.accent_text } else { st.p.text2 })
         v.text("l", label, if on { st.item_text_on } else { st.item_text })
         v.space()
-        if !count.is_empty() {
+        if count > 0 {
             v.row("n", ui.Box { w: .Hug, h: ui.Sizing.fixed(16.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: if on { st.pill_on } else { st.pill } }) { mut v =>
-                v.text("t", count, ts(mut v, medium(11.0), if on { st.p.accent_text } else { st.p.muted }))
+                v.text("t", "$count", ts(mut v, medium(11.0), if on { st.p.accent_text } else { st.p.muted }))
             }
         }
     }
@@ -419,7 +424,7 @@ priv fn draw_sidebar(s: State, mut v: ui.View<Msg>, st: St) {
             for k in 0..views.len() {
                 let (sv, glyph) = views[k]
                 let n = s.counts.of(sv)
-                let count = if sv == sheaf.SmartView.Recents || n <= 0 { "" } else { "$n" }
+                let count: u64 = if sv == sheaf.SmartView.Recents || n <= 0 { 0 } else { n.to_u64() }
                 let on = if sv == sheaf.SmartView.Tasks { s.pane == Pane.Tasks } else { s.pane == Pane.Pages && nav_is_view(s.nav, sv) }
                 let msg = if sv == sheaf.SmartView.Tasks { Msg.ShowTasks } else { Msg.Go(Nav.View(sv)) }
                 side_item(mut v, "v$k", glyph, sv.label(), count, on, st, move msg)
@@ -488,7 +493,7 @@ priv fn draw_sidebar(s: State, mut v: ui.View<Msg>, st: St) {
             section_head(mut v, "th", "TAGS", st, false)
             for t in s.tags {
                 let on = s.pane == Pane.Pages && nav_is_tag(s.nav, t.name)
-                side_item(mut v, "t${t.id}", "number", t.name, "${t.page_count}", on, st, Msg.Go(Nav.Tag(t.name.clone())))
+                side_item(mut v, "t${t.id}", "number", t.name, t.page_count.to_u64(), on, st, Msg.Go(Nav.Tag(t.name.clone())))
             }
             if s.tags.is_empty() {
                 v.row("notags", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 4.0) }) { mut v => v.text("t", "No tags yet", ts(mut v, sans(12.0), st.p.faint)) }
@@ -546,7 +551,7 @@ priv fn draw_list(s: State, mut v: ui.View<Msg>, st: St) {
                     icon(mut v, "i", "ellipsis", 15.0, st.p.text2)
                 }
             }
-            search_box(mut v, "search", "Full-text search (⌘K)...", s.search, .Fill, st) { move ch => Msg.Search(move ch) }
+            search_box(mut v, "search", key_label("Full-text search (⌘K)..."), s.search, .Fill, st) { move ch => Msg.Search(move ch) }
             v.row("ctl", ui.Box { w: .Fill, h: ui.Sizing.fixed(18.0), align: .Center }) { mut v =>
                 v.text("n", if s.pages.len() == 1 { "1 page" } else { "${s.pages.len()} pages" }, st.t115_muted)
                 v.space()

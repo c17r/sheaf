@@ -1,5 +1,6 @@
-/// The main loop's native work (`native/sheaf_mac.m`): the open panel and pasteboard for
-/// attaching files, and decoding attachment images for the preview. `update` only records an
+/// The main loop's native work (`native/sheaf_mac.m` on macOS, `linux.blood` elsewhere): the
+/// open panel and pasteboard for attaching files, the clipboard's text, and decoding attachment
+/// images for the preview. `update` only records an
 /// `Ask`; `pump` runs between UI turns, where AppKit can run a panel, and sends the result
 /// back as a message.
 namespace sheaf.app
@@ -51,19 +52,31 @@ pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     let msg: Option<Msg> = match ask {
         .None => .None
         .Pick { cell, line, col, at_caret } => {
-            let n = Platform.pick_files(0)
-            if n == -2 {
-                .Some(Msg.Notice("Attaching files is not available on this platform yet"))
-            } else if n <= 0 {
-                .None
+            let chosen: Option<str> = if std.os.macos() {
+                let n = Platform.pick_files(0)
+                if n == -2 { .Some("") } else if n <= 0 { .None } else { .Some(std.text.from_utf8_lossy(take_bytes(n).view_of())) }
             } else {
-                let files: Vec<sheaf.NewFile> = []
-                let failed: Vec<str> = []
-                read_files(std.text.from_utf8_lossy(take_bytes(n).view_of()), mut files, mut failed)
-                if files.is_empty() {
-                    .Some(Msg.Notice("Upload failed: could not read ${std.text.join(failed, ", ")}"))
-                } else {
-                    .Some(Msg.Attached { cell, line, col, at_caret, files })
+                match linux_pick_files() {
+                    .Paths(p) => .Some(p)
+                    .Cancelled => .None
+                    .Unavailable => .Some("")
+                }
+            }
+            match chosen {
+                .None => .None
+                .Some(paths) => {
+                    if paths.is_empty() {
+                        .Some(Msg.Notice(if std.os.macos() { "Attaching files is not available on this platform yet" } else { "Attaching files needs zenity or kdialog installed" }))
+                    } else {
+                        let files: Vec<sheaf.NewFile> = []
+                        let failed: Vec<str> = []
+                        read_files(paths, mut files, mut failed)
+                        if files.is_empty() {
+                            .Some(Msg.Notice("Upload failed: could not read ${std.text.join(failed, ", ")}"))
+                        } else {
+                            .Some(Msg.Attached { cell, line, col, at_caret, files })
+                        }
+                    }
                 }
             }
         }
@@ -71,13 +84,23 @@ pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Ma
             let files: Vec<sheaf.NewFile> = []
             let failed: Vec<str> = []
             if accepts_files(s, cell) {
-                let n = Platform.pasteboard_files()
-                if n > 0 {
-                    read_files(std.text.from_utf8_lossy(take_bytes(n).view_of()), mut files, mut failed)
+                let paths = if std.os.macos() {
+                    let n = Platform.pasteboard_files()
+                    if n > 0 { std.text.from_utf8_lossy(take_bytes(n).view_of()) } else { "" }
                 } else {
-                    let m = Platform.pasteboard_image()
+                    linux_clipboard_files()
+                }
+                if !paths.is_empty() {
+                    read_files(paths, mut files, mut failed)
+                } else {
+                    let png: Option<Vec<u8>> = if std.os.macos() {
+                        let m = Platform.pasteboard_image()
+                        if m > 0 { .Some(take_bytes(m)) } else { .None }
+                    } else {
+                        linux_clipboard_png()
+                    }
                     // A pasted screenshot is named as the browser named it.
-                    if m > 0 { files.push(sheaf.NewFile { name: "image.png", mime: "image/png", data: take_bytes(m) }) }
+                    if move png is .Some(data) { files.push(sheaf.NewFile { name: "image.png", mime: "image/png", data }) }
                 }
             }
             if !files.is_empty() {
@@ -86,11 +109,22 @@ pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Ma
             } else if !failed.is_empty() {
                 .Some(Msg.Notice("Attachment upload failed: could not read ${std.text.join(failed, ", ")}"))
             } else {
-                .Some(Msg.PasteText { cell, line, anchor, caret })
+                let text = ""
+                let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
+                if text.is_empty() { .None } else { .Some(Msg.PasteText { cell, line, anchor, caret, text }) }
             }
         }
     }
-    if move msg is .Some(m) {
+    let copy_failed = false
+    let out = s.clip_out.clone()
+    s.clip_out = .None
+    if out is .Some(text) {
+        let ok = false
+        let _ = r.with_window(ui.app.MAIN) { mut sh => ok = sh.clipboard_write(text) }
+        copy_failed = !ok
+    }
+    let msg2: Option<Msg> = if copy_failed { .Some(Msg.Notice("Could not copy")) } else { move msg }
+    if move msg2 is .Some(m) {
         let _ = r.send(mut s, ui.app.MAIN, move m) { mut st, move m2, mut c => handle(mut lib, mut st, move m2, mut c) }
         r.invalidate(ui.app.MAIN)
     }
@@ -109,6 +143,17 @@ priv fn sync_cursor(s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui
         let over = s.drag.is_some() || hot == divider_id(Edge.Sidebar) || hot == divider_id(Edge.PageList) || hot == divider_id(Edge.Split)
         let _ = lw.sh.set_cursor(if over { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.Default })
     }
+}
+
+/// Decodes attachment bytes for the preview: ImageIO on macOS, `pkg/image` elsewhere.
+priv fn decode_image(data: [u8]) -> Option<Decoded> needs { Platform } {
+    if !std.os.macos() { return decode_image_blood(data, IMAGE_MAX_W, IMAGE_MAX_H) }
+    let n = Platform.decode_image(data, IMAGE_MAX_W, IMAGE_MAX_H)
+    if n <= 0 { return .None }
+    let px = take_bytes(n)
+    let dims: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    Platform.image_dims(mut dims)
+    .Some(Decoded { pixels: px, w: dims[0], h: dims[1], tex_w: dims[2], tex_h: dims[3] })
 }
 
 priv fn has_img(imgs: Vec<Img>, id: str) -> bool {
@@ -131,17 +176,13 @@ priv fn sync_images(lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.ap
         let got = lib.attachment(id) catch { sheaf.SqlError { .. } => .None }
         if got is .Some((a, data)) {
             if sheaf.is_image_mime(a.mime_type) || a.mime_type == "application/octet-stream" {
-                let n = Platform.decode_image(data.view_of(), IMAGE_MAX_W, IMAGE_MAX_H)
-                if n > 0 {
-                    let px = take_bytes(n)
-                    let dims: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
-                    Platform.image_dims(mut dims)
+                if move decode_image(data.view_of()) is .Some(d) {
                     let up = ui.ImageId.none()
-                    let _ = r.with_window(ui.app.MAIN) { mut sh => up = sh.upload_image(px.view_of(), dims[2].to_u64(), dims[3].to_u64()) }
+                    let _ = r.with_window(ui.app.MAIN) { mut sh => up = sh.upload_image(d.pixels.view_of(), d.tex_w.to_u64(), d.tex_h.to_u64()) }
                     if !up.is_none() {
                         e.image = up
-                        e.w = dims[0].to_f32()
-                        e.h = dims[1].to_f32()
+                        e.w = d.w.to_f32()
+                        e.h = d.h.to_f32()
                         e.ok = true
                     }
                 }

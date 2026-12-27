@@ -330,7 +330,10 @@ priv fn draw_cell_controls(s: State, mut v: ui.View<Msg>, page: sheaf.PageSummar
             ("-- + Tab", "Section divider"), ("⌘+Shift+U", "Open URL")
         ]
         let flowed: Vec<Flowed> = []
-        for it in items { flowed.push(Flowed { text: "${it.0}|${it.1}", kind: 0, w: v.measure_text(it.0, bold(11.5)) + v.measure_text(": ${it.1}", sans(11.5)) }) }
+        for it in items {
+            let k = key_label(it.0)
+            flowed.push(Flowed { text: "$k|${it.1}", kind: 0, w: v.measure_text(k, bold(11.5)) + v.measure_text(": ${it.1}", sans(11.5)) })
+        }
         v.col("help", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(12.0, 6.0), style: st.help_strip }) { mut v =>
             let rows = wrap_items(flowed, 900.0, 14.0)
             for r in 0..rows.len() {
@@ -728,7 +731,7 @@ pub fn draw_todo(s: State, mut v: ui.View<Msg>, key: str, ci: u64, st: St, width
                             let ind = line.indent.to_f32() * 10.0 + 24.0
                             v.row("n$k", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: ind, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                                 let f = Flow { size: size * 0.92, lh: size * 0.92 * 1.65, face: FACE_ITALIC, color: st.p.muted, width: width - 20.0 - ind }
-                                flow(mut v, "t", [sheaf.render.MRun { text: line.text, italic: true }], f, st)
+                                flow(mut v, "t", [sheaf.render.MRun { text: line.text.clone(), italic: true }], f, st)
                             }
                         }
                     }

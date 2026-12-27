@@ -826,7 +826,7 @@ priv fn task_pieces(text: str) -> Vec<Piece> {
 }
 
 /// Task text with tag chips and links, wrapped to `width` in mono `size`.
-pub fn task_text(mut v: ui.View<Msg>, key: str, text: str, overdue: bool, status: Option<sheaf.tasks.Status>, size: f32, lh: f32, width: f32, st: St, on_tag: bool) {
+priv fn task_text(mut v: ui.View<Msg>, key: str, text: str, overdue: bool, status: Option<sheaf.tasks.Status>, size: f32, lh: f32, width: f32, st: St, on_tag: bool) {
     let pieces = task_pieces(text)
     let p = st.p
     let ink = match status {

@@ -1,0 +1,288 @@
+/// The desktop pieces `native/sheaf_mac.m` does with AppKit, done the Linux way: a file chooser
+/// (`zenity` or `kdialog`), clipboard files and images (`wl-paste` on Wayland, `xclip` on X11),
+/// image decoding (pure Blood `pkg/image`), and the fonts and icons the window draws with.
+namespace sheaf.app
+
+/// What a file chooser answered.
+pub enum Picked {
+    /// The chosen paths, one per line.
+    Paths(str)
+    Cancelled
+    /// No chooser program is installed.
+    Unavailable
+}
+
+/// Runs `program args...`; `.Err(true)` when it is not installed, `.Err(false)` when it fails.
+priv fn try_run(program: str, args: [str]) -> Result<str, bool> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .Err(true)
+        std.sys.Nonzero { .. } => return .Err(false)
+    }
+    .Ok(out.stdout.clone())
+}
+
+/// Asks for files to attach with the desktop's chooser: GNOME's `zenity`, else KDE's `kdialog`.
+/// Blocks the main loop while the chooser is open, as the macOS sheet does.
+pub fn linux_pick_files() -> Picked needs { std.sys.Process, std.sys.Env } {
+    let zen = try_run("zenity", ["--file-selection", "--multiple", "--separator=\n", "--title=Attach Files"])
+    match zen {
+        .Ok(out) => return paths_or_cancel(out)
+        .Err(false) => return .Cancelled
+        .Err(true) => {}
+    }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    match try_run("kdialog", ["--title", "Attach Files", "--getopenfilename", home, "--multiple", "--separate-output"]) {
+        .Ok(out) => paths_or_cancel(out)
+        .Err(false) => .Cancelled
+        .Err(true) => .Unavailable
+    }
+}
+
+priv fn paths_or_cancel(out: str) -> Picked {
+    let t = std.text.trim(out)
+    if t.is_empty() { .Cancelled } else { .Paths(t.clone()) }
+}
+
+/// Whether the window runs under Wayland (else X11).
+priv fn on_wayland() -> bool needs { std.sys.Env } {
+    !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty()
+}
+
+/// The MIME types the clipboard offers, one per line (empty when it cannot be read).
+priv fn clipboard_types() -> str needs { std.sys.Process, std.sys.Env } {
+    let got = if on_wayland() { try_run("wl-paste", ["--list-types"]) } else { try_run("xclip", ["-selection", "clipboard", "-target", "TARGETS", "-out"]) }
+    match got { .Ok(t) => t, .Err(_) => "" }
+}
+
+priv fn offers(types: str, mime: str) -> bool {
+    for t in std.text.split(types, "\n") { if std.text.trim(t) == mime { return true } }
+    false
+}
+
+/// Files copied in a file manager (`text/uri-list` on the clipboard), as paths one per line.
+pub fn linux_clipboard_files() -> str needs { std.sys.Process, std.sys.Env } {
+    if !offers(clipboard_types(), "text/uri-list") { return "" }
+    let got = if on_wayland() { try_run("wl-paste", ["--no-newline", "--type", "text/uri-list"]) } else { try_run("xclip", ["-selection", "clipboard", "-target", "text/uri-list", "-out"]) }
+    let .Ok(list) = got else { return "" }
+    file_uri_paths(list)
+}
+
+/// The local paths of the `file://` URIs in a `text/uri-list`, one per line; comment lines and
+/// other schemes are dropped.
+pub fn file_uri_paths(list: str) -> str {
+    let out = ""
+    for raw in std.text.split(list, "\n") {
+        let line = std.text.trim(raw)
+        if !line.starts_with("file://") { continue }
+        let rest = line[7..line.len()].clone()
+        // `file://host/path`: only the local host's files can be read.
+        let slash = std.text.find(rest, "/") ?? std.u64.MAX
+        if slash == std.u64.MAX { continue }
+        let host = rest[0..slash].clone()
+        if !host.is_empty() && host != "localhost" { continue }
+        let path = sheaf.percent_decode(rest[slash..rest.len()])
+        if !out.is_empty() { out.push("\n") }
+        out.push(path)
+    }
+    out
+}
+
+/// A copied image (a screenshot) as PNG bytes, if the clipboard offers one.
+pub fn linux_clipboard_png() -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !offers(clipboard_types(), "image/png") { return .None }
+    let tmp = try { std.fs_ops.TempFile.create("sheaf-paste")? } catch { std.sys.IoError { .. } => return .None }
+    let path = tmp.path()
+    let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+    let script = if on_wayland() { "wl-paste --no-newline --type image/png > \"$1\"" } else { "xclip -selection clipboard -target image/png -out > \"$1\"" }
+    let ran = try_run("/bin/sh", ["-c", script, "sh", path.clone()])
+    let data = if ran is .Ok(_) { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => Vec.new() } } else { Vec.new() }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    if data.is_empty() { .None } else { .Some(data) }
+}
+
+/// A decoded attachment image: straight-alpha RGBA8 texels at `tex_w` by `tex_h`, and the
+/// natural size a browser lays it out at.
+pub struct Decoded {
+    pixels: Vec<u8>
+    w: u32
+    h: u32
+    tex_w: u32
+    tex_h: u32
+}
+
+/// Decodes PNG, JPEG, GIF, WebP, BMP or QOI bytes, scaled down (never up) to fit `max_w` by
+/// `max_h`, as `sheaf_native_decode_image` does with ImageIO on macOS. EXIF orientation is not
+/// applied.
+pub fn decode_image_blood(data: [u8], max_w: u32, max_h: u32) -> Option<Decoded> {
+    let img = try { image.decode(data, image.Caps.default())? } catch {
+        image.Error.Malformed => return .None
+        image.Error.Unsupported => return .None
+        image.Error.PixelLimit { .. } => return .None
+    }
+    if img.w == 0 || img.h == 0 { return .None }
+    let w = img.w
+    let h = img.h
+    let scale: f64 = 1.0
+    if max_w > 0 && w > max_w { scale = max_w.to_f64() / w.to_f64() }
+    if max_h > 0 && h.to_f64() * scale > max_h.to_f64() { scale = max_h.to_f64() / h.to_f64() }
+    if scale >= 1.0 { return .Some(Decoded { pixels: move img.pixels, w, h, tex_w: w, tex_h: h }) }
+    let tw = (w.to_f64() * scale + 0.5).to_u32()
+    let th = (h.to_f64() * scale + 0.5).to_u32()
+    let tw1 = if tw < 1 { 1u32 } else { tw }
+    let th1 = if th < 1 { 1u32 } else { th }
+    let small = try { image.resize(img, tw1, th1)? } catch {
+        image.Error.Malformed => return .None
+        image.Error.Unsupported => return .None
+        image.Error.PixelLimit { .. } => return .None
+    }
+    .Some(Decoded { pixels: move small.pixels, w, h, tex_w: tw1, tex_h: th1 })
+}
+
+// ---------------------------------------------------------------- fonts
+
+/// Every font file under the usual Linux font folders, by file name.
+priv fn font_files() -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data_home = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    let roots = [std.path.join(data_home, "fonts"), std.path.join(home, ".fonts"), "/usr/local/share/fonts", "/usr/share/fonts"]
+    let found: Vec<(str, str)> = []
+    for root in roots {
+        let entries = std.fs_ops.walk_dir(root) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            if e.is_dir { continue }
+            let lower = std.text.lower(e.path)
+            if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") {
+                found.push((sheaf.path_file_name(e.path), e.path.clone()))
+            }
+        }
+    }
+    found
+}
+
+/// The path of the first of `names` installed.
+priv fn first_font(files: [(str, str)], names: [str]) -> Option<str> {
+    for n in names {
+        for f in files { if f.0 == n { return .Some(f.1.clone()) } }
+    }
+    .None
+}
+
+/// The extra faces on Linux. Code: JetBrains Mono when installed (by family, as on macOS), else
+/// DejaVu Sans Mono, Liberation Mono, Noto Sans Mono or Ubuntu Mono files. Prose italic and the
+/// math faces come from the first installed of a few common families; a face none of them
+/// supplies is left to the regular sans.
+pub fn linux_fonts() -> Vec<(u8, str, u8)> needs { std.sys.Fs, std.sys.Env } {
+    let files = font_files()
+    let out: Vec<(u8, str, u8)> = []
+    let jb = first_font(files, ["JetBrainsMono[wght].ttf", "JetBrainsMono-Regular.ttf", "JetBrainsMono-Regular.otf"])
+    if jb is .Some(_) {
+        out.push((FACE_CODE, "JetBrains Mono", 0u8))
+        out.push((FACE_CODE_ITALIC, "JetBrainsMono-Italic", 0u8))
+        out.push((FACE_MONO_BOLD, "JetBrains Mono", 3u8))
+    } else {
+        let mono = [
+            ["DejaVuSansMono.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-Bold.ttf"]
+            ["LiberationMono-Regular.ttf", "LiberationMono-Italic.ttf", "LiberationMono-Bold.ttf"]
+            ["NotoSansMono-Regular.ttf", "NotoSansMono-Regular.ttf", "NotoSansMono-Bold.ttf"]
+            ["UbuntuMono-R.ttf", "UbuntuMono-RI.ttf", "UbuntuMono-B.ttf"]
+        ]
+        for k in 0..mono.len() {
+            let fam = mono[k].clone()
+            if first_font(files, [fam[0].clone()]) is .Some(reg) {
+                let it = first_font(files, [fam[1].clone()]) ?? reg.clone()
+                let bold = first_font(files, [fam[2].clone()]) ?? reg.clone()
+                out.push((FACE_CODE, reg, 0u8))
+                out.push((FACE_CODE_ITALIC, it, 0u8))
+                out.push((FACE_MONO_BOLD, bold, 0u8))
+                break
+            }
+        }
+    }
+    let italic = first_font(files, ["Ubuntu-Italic.ttf", "Ubuntu-RI.ttf", "NotoSans-Italic.ttf", "DejaVuSans-Oblique.ttf", "LiberationSans-Italic.ttf"])
+    if italic is .Some(p) { out.push((FACE_ITALIC, p, 0u8)) }
+    let math_it = first_font(files, ["STIXTwoText-Italic.ttf", "STIXTwoText-Italic.otf", "STIXGeneral-Italic.otf", "DejaVuSerif-Italic.ttf", "LiberationSerif-Italic.ttf", "DejaVuSans-Oblique.ttf"])
+    if math_it is .Some(p) { out.push((FACE_MATH_IT, p, 0u8)) }
+    let math = first_font(files, ["STIXTwoText-Regular.ttf", "STIXTwoText.ttf", "STIXTwoText-Regular.otf", "STIXGeneral-Regular.otf", "STIXGeneral.otf", "DejaVuSerif.ttf", "LiberationSerif-Regular.ttf"])
+    if math is .Some(p) { out.push((FACE_MATH, p, 0u8)) }
+    let math_sym = first_font(files, ["STIXTwoMath-Regular.otf", "STIXTwoMath.otf", "STIXGeneral-Regular.otf", "STIXGeneral.otf", "DejaVuSans.ttf"])
+    if math_sym is .Some(p) { out.push((FACE_MATH_SYM, p, 0u8)) }
+    out
+}
+
+// ---------------------------------------------------------------- icons
+
+/// The character standing in for SF Symbol `name` on Linux, and the face to draw it in; every
+/// character is in DejaVu Sans, which nearly every Linux desktop installs.
+pub fn linux_glyph(name: str) -> Option<(str, u8)> {
+    let r = ui.FACE_REGULAR
+    let g = match name {
+        "magnifyingglass" => "⚲"
+        "checkmark" => "✓"
+        "checkmark.circle" => "✓"
+        "checkmark.square" => "☑"
+        "plus" => "+"
+        "xmark" => "✕"
+        "xmark.circle" => "⊗"
+        "exclamationmark.circle" => "!"
+        "questionmark.circle" => "?"
+        "cylinder.split.1x2" => "⛁"
+        "gear" => "⚙"
+        "gearshape" => "⚙"
+        "book" => "▥"
+        "book.closed" => "▥"
+        "books.vertical" => "▥"
+        "pencil" => "✎"
+        "square.and.pencil" => "✎"
+        "arrow.down.to.line" => "⇩"
+        "arrow.up" => "↑"
+        "arrow.down" => "↓"
+        "arrow.up.right.square" => "↗"
+        "arrow.uturn.backward" => "↶"
+        "arrow.triangle.branch" => "⎇"
+        "square.and.arrow.up" => "⇧"
+        "rectangle.portrait.and.arrow.right" => "⇥"
+        "trash" => "⌧"
+        "number" => "#"
+        "ellipsis" => "⋯"
+        "chevron.down" => "▾"
+        "chevron.right" => "▸"
+        "chevron.left" => "◂"
+        "star" => "☆"
+        "star.fill" => "★"
+        "sidebar.left" => "◧"
+        "rectangle.split.2x1" => "◫"
+        "display" => "▶"
+        "link" => "⚭"
+        "doc.on.doc" => "❐"
+        "square.stack.3d.up" => "❏"
+        "doc.text" => "▤"
+        "doc.richtext" => "▤"
+        "doc.badge.plus" => "⊞"
+        "scroll" => "≣"
+        "eye" => "◉"
+        "eye.slash" => "○"
+        "calendar" => "▦"
+        "calendar.badge.clock" => "◷"
+        "clock" => "◷"
+        "archivebox" => "⊟"
+        "tray" => "⊔"
+        "folder" => "❒"
+        "photo" => "▨"
+        "textformat" => "T"
+        "textformat.size" => "H"
+        "list.bullet" => "☰"
+        "list.number" => "№"
+        "text.quote" => "❝"
+        "chevron.left.forwardslash.chevron.right" => "</>"
+        "tablecells" => "▦"
+        "sum" => "∑"
+        "underline" => "U"
+        "strikethrough" => "S"
+        "bold" => return .Some(("B", ui.FACE_BOLD))
+        "italic" => return .Some(("I", FACE_ITALIC))
+        _ => return .None
+    }
+    .Some((g, r))
+}

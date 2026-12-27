@@ -55,8 +55,8 @@ pub struct Img {
     ok: bool = false
 }
 
-/// Native work `update` asks the main loop to do (`native.blood`): it needs AppKit, which runs
-/// between UI turns, and its result comes back as a message.
+/// Native work `update` asks the main loop to do (`native.blood`): it needs the window or a
+/// native panel, which run between UI turns, and its result comes back as a message.
 @derive(Copy)
 pub enum Ask {
     None
@@ -142,6 +142,8 @@ pub struct State {
     switch_to: Option<str> = .None
     /// Native work for the main loop.
     ask: Ask = Ask.None
+    /// Text for the main loop to put on the system clipboard (the window owns the clipboard).
+    clip_out: Option<str> = .None
     /// Attachment images decoded for the preview, by attachment id.
     images: Vec<Img> = []
     /// The divider being dragged, and its width (or split percent) when the drag began.
@@ -244,8 +246,8 @@ pub enum Msg {
     Attach
     /// Files chosen or pasted for `cell`: stored in the library and linked from the cell.
     Attached { cell: u64, line: u64, col: u64, at_caret: bool, files: Vec<sheaf.NewFile> }
-    /// ⌘V found no files on the pasteboard: paste its text over the selection.
-    PasteText { cell: u64, line: u64, anchor: u64, caret: u64 }
+    /// ⌘V found no files on the pasteboard: paste its `text` over the selection.
+    PasteText { cell: u64, line: u64, anchor: u64, caret: u64, text: str }
     /// A divider drag: `dx` points since the press, in a window `win_w` wide whose editor body
     /// (the split's container) is `body_w` wide.
     Resize { edge: Edge, phase: DragPhase, dx: f32, win_w: f32, body_w: f32 }
@@ -443,45 +445,42 @@ pub fn insert_text(mut s: State, cell: u64, line: u64, anchor: u64, caret: u64, 
     place(mut s, cell, head + lo + ins.len(), mut cmds)
 }
 
-/// The system clipboard's text (macOS `pbpaste`).
-priv fn clipboard_text() -> Option<str> needs { std.sys.Process } {
-    let out = try { std.sys.Process.run(std.sys.command("pbpaste"))? } catch {
-        std.sys.IoError { .. } => return .None
-        std.sys.Nonzero { .. } => return .None
-    }
-    let t = out.stdout.clone()
-    if t.is_empty() { .None } else { .Some(t) }
-}
-
-/// Puts `text` on the system clipboard (macOS `pbcopy`, via a scratch file).
-priv fn copy_text(text: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let tmp = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "sheaf-clip.txt")
-    let ok = try { std.sys.Fs.write_atomic(tmp, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
-    if !ok { return false }
-    let cmd = std.sys.command("/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "pbcopy < \"$1\"")
-    std.sys.arg(mut cmd, "sh")
-    std.sys.arg(mut cmd, tmp)
-    let done = try { let _ = std.sys.Process.run(cmd)?; true } catch {
+/// Opens `target` (a file path or URL) with the desktop's default app: `open` on macOS,
+/// `xdg-open` elsewhere.
+priv fn open_external(target: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(if std.os.macos() { "open" } else { "xdg-open" })
+    std.sys.arg(mut cmd, target)
+    try { let _ = std.sys.Process.run(cmd)?; true } catch {
         std.sys.IoError { .. } => false
         std.sys.Nonzero { .. } => false
     }
-    let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
-    done
 }
 
-/// Whether macOS is in Dark Mode (`defaults read -g AppleInterfaceStyle`).
-pub fn macos_dark() -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("defaults")
-    std.sys.arg(mut cmd, "read")
-    std.sys.arg(mut cmd, "-g")
-    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+/// The standard output of `program args...`, or `.None` when it cannot run or fails.
+pub fn run_output(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
     let out = try { std.sys.Process.run(cmd)? } catch {
-        std.sys.IoError { .. } => return false
-        std.sys.Nonzero { .. } => return false
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
     }
-    out.stdout.contains("Dark")
+    .Some(out.stdout.clone())
+}
+
+/// Whether the desktop prefers a dark appearance. macOS: `defaults read -g AppleInterfaceStyle`.
+/// Linux: the freedesktop portal's `color-scheme` (1 = prefer dark), else GNOME's setting.
+pub fn system_dark() -> bool needs { std.sys.Process } {
+    if std.os.macos() {
+        return (run_output("defaults", ["read", "-g", "AppleInterfaceStyle"]) ?? "").contains("Dark")
+    }
+    let portal = run_output("dbus-send", ["--session", "--print-reply=literal", "--reply-timeout=500", "--dest=org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings.Read", "string:org.freedesktop.appearance", "string:color-scheme"])
+    if portal is .Some(out) {
+        if out.contains("uint32 1") { return true }
+        if out.contains("uint32 2") { return false }
+    }
+    let scheme = run_output("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"]) ?? ""
+    if scheme.contains("dark") { return true }
+    std.text.lower(run_output("gsettings", ["get", "org.gnome.desktop.interface", "gtk-theme"]) ?? "").contains("dark")
 }
 
 priv fn resolve_theme(mut s: State) {
@@ -888,7 +887,8 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
         }
         .CopyCell(cell) => {
             if cell >= s.cells.len() { return }
-            s.status = if copy_text(cell_text(s.cells[cell])) { "Copied to clipboard" } else { "Could not copy" }
+            s.clip_out = .Some(cell_text(s.cells[cell]))
+            s.status = "Copied to clipboard"
         }
         .ExpandDates => {
             let ci = s.active
@@ -1061,7 +1061,8 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
         .CopyLink => {
             let pid = page_id(s)
             if pid.is_empty() { return }
-            s.status = if copy_text("sheaf://page/$pid") { "Copied internal link sheaf://page/$pid" } else { "Could not copy" }
+            s.clip_out = .Some("sheaf://page/$pid")
+            s.status = "Copied internal link sheaf://page/$pid"
         }
         .ToggleTask { cell, line, cancel } => {
             let _ = lib.toggle_task(cell, line, cancel, s.settings.auto_timestamp, s.now)?
@@ -1286,10 +1287,9 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
         .Attached { cell, line, col, at_caret, files } => {
             attach_files(lib, mut s, cell, line, col, at_caret, files, mut cmds)?
         }
-        .PasteText { cell, line, anchor, caret } => {
-            if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
-            let .Some(t) = clipboard_text() else { return }
-            insert_text(mut s, cell, line, anchor, caret, t, mut cmds)
+        .PasteText { cell, line, anchor, caret, text } => {
+            if cell >= s.cells.len() || line >= s.cells[cell].lines.len() || text.is_empty() { return }
+            insert_text(mut s, cell, line, anchor, caret, text, mut cmds)
             save_cell(lib, mut s, cell)?
         }
         .Quit => { cmds.quit() }
@@ -1394,12 +1394,7 @@ priv fn open_attachment(lib: sheaf.Library, mut s: State, id: str)
         true
     } catch { std.sys.IoError { .. } => false }
     if !written { s.status = "Could not write $path"; return }
-    let cmd = std.sys.command("open")
-    std.sys.arg(mut cmd, path)
-    try { let _ = std.sys.Process.run(cmd)? } catch {
-        std.sys.IoError { .. } => s.status = "Could not open ${a.filename}"
-        std.sys.Nonzero { .. } => s.status = "Could not open ${a.filename}"
-    }
+    if !open_external(path) { s.status = "Could not open ${a.filename}" }
 }
 
 /// Follows a link from a preview: a wiki link `[[title]]`, `sheaf://page/<id>`, or a URL (opened
@@ -1427,12 +1422,7 @@ priv fn open_link(lib: sheaf.Library, mut s: State, target: str, mut cmds: ui.Cm
         return
     }
     if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
-        let cmd = std.sys.command("open")
-        std.sys.arg(mut cmd, target)
-        try { let _ = std.sys.Process.run(cmd)? } catch {
-            std.sys.IoError { .. } => s.status = "Could not open $target"
-            std.sys.Nonzero { .. } => s.status = "Could not open $target"
-        }
+        if !open_external(target) { s.status = "Could not open $target" }
     }
 }
 
@@ -1585,12 +1575,7 @@ priv fn line_key(lib: sheaf.Library, mut s: State, ci: u64, li: u64, key: Key, m
         .OpenUrl => {
             let urls = sheaf.tasks.extract_urls(line)
             if urls.is_empty() { s.status = "No URL on this line"; return }
-            let cmd = std.sys.command("open")
-            std.sys.arg(mut cmd, urls[0])
-            try { let _ = std.sys.Process.run(cmd)? } catch {
-                std.sys.IoError { .. } => s.status = "Could not open ${urls[0]}"
-                std.sys.Nonzero { .. } => s.status = "Could not open ${urls[0]}"
-            }
+            if !open_external(urls[0]) { s.status = "Could not open ${urls[0]}" }
         }
     }
 }

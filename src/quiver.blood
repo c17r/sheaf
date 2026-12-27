@@ -49,7 +49,8 @@ priv fn std.text.trim_end_matches_slash(p: str) -> str {
     p[0..e].clone()
 }
 
-priv fn percent_decode(s: str) -> str {
+/// `s` with `%XX` escapes decoded (invalid escapes kept as typed).
+pub fn percent_decode(s: str) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < s.len() {

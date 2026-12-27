@@ -1,0 +1,57 @@
+namespace sheaf.linux_tests
+
+test "linux: file URIs from a clipboard uri-list" {
+    let list = "# copied by Files\r\nfile:///home/me/My%20Shot.png\r\nfile://localhost/tmp/a%25b.txt\nfile://server/share/x.pdf\nhttps://example.com/y.png\n"
+    assert sheaf.app.file_uri_paths(list) == "/home/me/My Shot.png\n/tmp/a%b.txt"
+    assert sheaf.app.file_uri_paths("") == ""
+}
+
+test "linux: images decode in Blood, scaled down to the texture limits" {
+    let px: Vec<u8> = []
+    for k in 0..40 * 20 { px.push(200u8); px.push(100u8); px.push((k % 256).to_u8()); px.push(255u8) }
+    let png = try { image.png_encode(image.Image { w: 40, h: 20, pixels: px })? } catch { _ => { assert false; return } }
+    let .Some(full) = sheaf.app.decode_image_blood(png.view_of(), 1840, 8192) else { assert false; return }
+    assert full.w == 40 && full.h == 20 && full.tex_w == 40 && full.tex_h == 20
+    assert full.pixels.len() == 40 * 20 * 4
+    assert full.pixels[0] == 200u8 && full.pixels[1] == 100u8 && full.pixels[3] == 255u8
+    // Too wide: scaled to the width limit, keeping the natural size for layout.
+    let .Some(small) = sheaf.app.decode_image_blood(png.view_of(), 10, 8192) else { assert false; return }
+    assert small.w == 40 && small.h == 20 && small.tex_w == 10 && small.tex_h == 5
+    assert small.pixels.len() == 10 * 5 * 4
+    // Too tall after that: the height limit wins.
+    let .Some(short) = sheaf.app.decode_image_blood(png.view_of(), 1840, 4) else { assert false; return }
+    assert short.tex_w == 8 && short.tex_h == 4
+    // Not an image.
+    let junk: Vec<u8> = [1u8, 2u8, 3u8]
+    assert sheaf.app.decode_image_blood(junk.view_of(), 100, 100) is .None
+}
+
+test "linux: every icon the app draws has a stand-in character" {
+    let names = [
+        "magnifyingglass", "checkmark", "checkmark.circle", "checkmark.square", "plus", "xmark", "xmark.circle"
+        "exclamationmark.circle", "questionmark.circle", "cylinder.split.1x2", "gearshape", "book", "book.closed"
+        "books.vertical", "pencil", "square.and.pencil", "arrow.down.to.line", "arrow.up.right.square"
+        "arrow.uturn.backward", "arrow.triangle.branch", "square.and.arrow.up", "rectangle.portrait.and.arrow.right"
+        "trash", "number", "ellipsis", "chevron.down", "chevron.right", "chevron.left", "star", "star.fill"
+        "sidebar.left", "rectangle.split.2x1", "display", "link", "doc.on.doc", "square.stack.3d.up", "doc.text"
+        "doc.richtext", "doc.badge.plus", "scroll", "eye", "eye.slash", "calendar", "calendar.badge.clock", "clock"
+        "archivebox", "tray", "folder", "photo", "textformat", "textformat.size", "list.bullet", "list.number"
+        "text.quote", "chevron.left.forwardslash.chevron.right", "tablecells", "sum", "bold", "italic", "underline"
+        "strikethrough"
+    ]
+    for n in names { assert sheaf.app.linux_glyph(n) is .Some(_) }
+    assert sheaf.app.linux_glyph("bold") == .Some(("B", ui.FACE_BOLD))
+    assert sheaf.app.linux_glyph("no.such.symbol") is .None
+}
+
+test "linux: shortcut hints name this platform's keys" {
+    let search = sheaf.app.key_label("Full-text search (⌘K)...")
+    let cancel = sheaf.app.key_label("Alt+C / Ctrl+C")
+    if std.os.macos() {
+        assert search == "Full-text search (⌘K)..." && cancel == "Alt+C / Ctrl+C"
+    } else {
+        assert search == "Full-text search (Ctrl+K)..."
+        assert sheaf.app.key_label("⌘+Shift+A") == "Ctrl+Shift+A"
+        assert cancel == "Alt+C"
+    }
+}
