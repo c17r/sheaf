@@ -403,8 +403,12 @@ priv fn draw_grip(mut v: ui.View<Msg>, st: St) {
     }
 }
 
-/// A cell's source lines: the line being edited is a text field, the rest are coloured,
-/// wrapped display rows that start editing where they are clicked.
+/// The edited line's selection fill, as `pkg/ui` paints a text field's.
+priv const SELECTION: ui.Color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+
+/// A cell's source lines as coloured rows wrapped at the cell's width that start editing where
+/// they are clicked. The edited line is drawn the same way, with a caret and selection, over a
+/// hidden text field that takes its typing.
 priv fn draw_lines(s: State, mut v: ui.View<Msg>, i: u64, m: Metrics, st: St) {
     let cv = s.cells[i]
     let code_like = cv.kind != sheaf.CellType.Todo && cv.kind != sheaf.CellType.Text
@@ -423,12 +427,8 @@ priv fn draw_lines(s: State, mut v: ui.View<Msg>, i: u64, m: Metrics, st: St) {
         .Diagram => "mermaid"
         _ => "plaintext"
     }
-    let fpad = field_pad(m.lh, m.size, 0.0, 0.0)
-    let field_style = match cv.kind {
-        .Text => v.style(ui.Style { bg: .Some(st.p.surface), color: .Some(st.p.text), font: sans(m.size), caret_ink: .Some(st.p.accent), pad: fpad })
-        .Todo => v.style(ui.Style { bg: .Some(st.p.surface), color: .Some(st.p.text), font: mono(m.size), caret_ink: .Some(st.p.accent), pad: fpad })
-        _ => v.style(ui.Style { bg: .Some(colors.line_bg), color: .Some(colors.fg), font: mono(m.size), caret_ink: .Some(st.p.accent), pad: fpad })
-    }
+    // The edited line's field is invisible: its text, caret and selection are drawn by the rows.
+    let field_style = v.style(ui.Style { color: .Some(ui.Color.clear()), caret_ink: .Some(ui.Color.clear()), font: if m.mono { mono(m.size) } else { sans(m.size) } })
     let plain_ink = if code_like { colors.fg } else { st.p.text }
     let plain = ts(mut v, if m.mono { mono(m.size) } else { sans(m.size) }, plain_ink)
     let vpad: f32 = 8.0
@@ -456,39 +456,89 @@ priv fn draw_lines(s: State, mut v: ui.View<Msg>, i: u64, m: Metrics, st: St) {
                         v.row("t", ui.Box { w: .Hug, h: ui.Sizing.fixed(m.lh), align: .Center }) { mut v => v.text("t", "${j + 1}", gutter_text) }
                     }
                 }
-                if editing && s.edit_line == j {
-                    v.row("pad", ui.Box { w: ui.Sizing.fixed(left), h: ui.Sizing.fixed(m.lh) }) { mut _v => }
-                    v.text_field("l$j", "", cv.lines[j], ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(m.lh), style: field_style }) { move ch => Msg.Line { cell: ci, line: lj, change: move ch } }
-                    bind_line_keys(s, mut v, ci, lj, cv.kind)
-                    gap(mut v, "rp", if m.left > 6.0 { m.left } else { 4.0 }, 1.0)
-                } else {
-                    v.col("d", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
-                        if empty {
-                            v.row("ph", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
-                                v.text("t", placeholder_of(cv.kind), ts(mut v, if m.mono { mono(m.size) } else { sans(m.size) }, st.p.faint))
+                let on_edit = editing && s.edit_line == j
+                v.col("d", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                    if on_edit {
+                        // A 1-point field behind the rows takes typing, clipboard and undo but
+                        // draws nothing (a field needs some height to take focus): the rows show
+                        // the line wrapped, with the field's caret and selection.
+                        v.stack("ed", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.text_field("l$j", "", cv.lines[j], ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(1.0), style: field_style }) { move ch => Msg.Line { cell: ci, line: lj, change: move ch } }
+                            bind_line_keys(s, mut v, ci, lj, cv.kind, cols)
+                            v.on_input { move e =>
+                                match e.kind {
+                                    .Focus => ui.Reply.Send(Msg.LineFocus { cell: ci, line: lj, on: true })
+                                    .Blur => ui.Reply.Send(Msg.LineFocus { cell: ci, line: lj, on: false })
+                                    _ => ui.Reply.Pass
+                                }
                             }
-                        } else if code_like {
+                            let f = cv.lines[j]
                             let rows = wrap_cols(line, cols)
                             let merged = merge(toks)
-                            for r in 0..rows.len() {
-                                let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
-                                draw_tokens(mut v, "w$r", line, merged, rows[r], to, m.size, lh, colors)
-                            }
-                        } else {
-                            let rows = wrap_cols(line, cols)
-                            for r in 0..rows.len() {
-                                let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
-                                v.row("w$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
-                                    v.text("t", if rows[r] >= to { " " } else { line[rows[r]..to].clone() }, plain)
+                            let font = if m.mono { mono(m.size) } else { sans(m.size) }
+                            let caret = f.selection.caret
+                            let (crow, _) = caret_row(line, cols, caret)
+                            let lo = if f.selection.anchor < caret { f.selection.anchor } else { caret }
+                            let hi = if f.selection.anchor < caret { caret } else { f.selection.anchor }
+                            let caret_h = fmin(lh, m.size * 1.3)
+                            v.col("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                for r in 0..rows.len() {
+                                    let from = rows[r]
+                                    let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
+                                    let marks: Vec<ui.PaintRect> = []
+                                    if hi > lo && lo < to && hi > from {
+                                        let a = if lo > from { lo } else { from }
+                                        let b = if hi < to { hi } else { to }
+                                        let x0 = v.measure_text(line[from..a].clone(), font)
+                                        let x1 = v.measure_text(line[from..b].clone(), font)
+                                        marks.push(ui.PaintRect { at: ui.Rect.new(x0, 0.0, x1 - x0, lh), fill: SELECTION })
+                                    }
+                                    if s.line_focused && r == crow {
+                                        let x = v.measure_text(line[from..caret].clone(), font)
+                                        marks.push(ui.PaintRect { at: ui.Rect.new(x, (lh - caret_h) / 2.0, 1.5, caret_h), fill: st.p.accent })
+                                    }
+                                    if code_like {
+                                        draw_tokens(mut v, "w$r", line, merged, from, to, m.size, lh, colors, marks)
+                                    } else {
+                                        v.row("w$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+                                            for mk in marks { let _ = v.paint_rect(mk) }
+                                            v.text("t", if from >= to { " " } else { line[from..to].clone() }, plain)
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    v.on_input { move e =>
-                        match e.kind {
-                            .Down { .. } => ui.Reply.Send(Msg.LineClick { cell: ci, line: lj, x: e.x - left, y: e.y, cw, lh, cols })
-                            _ => ui.Reply.Pass
+                    } else if empty {
+                        v.row("ph", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+                            v.text("t", placeholder_of(cv.kind), ts(mut v, if m.mono { mono(m.size) } else { sans(m.size) }, st.p.faint))
                         }
+                    } else if code_like {
+                        let rows = wrap_cols(line, cols)
+                        let merged = merge(toks)
+                        for r in 0..rows.len() {
+                            let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
+                            draw_tokens(mut v, "w$r", line, merged, rows[r], to, m.size, lh, colors, [])
+                        }
+                    } else {
+                        let rows = wrap_cols(line, cols)
+                        for r in 0..rows.len() {
+                            let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
+                            v.row("w$r", ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+                                v.text("t", if rows[r] >= to { " " } else { line[rows[r]..to].clone() }, plain)
+                            }
+                        }
+                    }
+                }
+                // Presses place the caret (or select a word or the line); while the press that
+                // placed it is held, moves drag a selection across the edited line.
+                let dragging = on_edit && s.line_drag
+                v.on_input { move e =>
+                    match e.kind {
+                        .Down { clicks, .. } => ui.Reply.Send(Msg.LineClick { cell: ci, line: lj, x: e.x - left, y: e.y, cw, lh, cols, clicks, shift: e.mods.shift })
+                        .Move => if dragging { ui.Reply.Send(Msg.LineDrag { cell: ci, line: lj, x: e.x - left, y: e.y, cw, lh, cols }) } else { ui.Reply.Pass }
+                        .Up { .. } => if dragging { ui.Reply.Send(Msg.LineDragEnd) } else { ui.Reply.Pass }
+                        .Cancel => if dragging { ui.Reply.Send(Msg.LineDragEnd) } else { ui.Reply.Pass }
+                        _ => ui.Reply.Pass
                     }
                 }
             }
@@ -500,13 +550,14 @@ priv fn draw_lines(s: State, mut v: ui.View<Msg>, i: u64, m: Metrics, st: St) {
 }
 
 /// The editing keys of a line field (PlainTasks keys in To Do cells).
-priv fn bind_line_keys(s: State, mut v: ui.View<Msg>, ci: u64, li: u64, kind: sheaf.CellType) {
+/// Up and Down move a visual row of the line wrapped at `cols` before leaving it.
+priv fn bind_line_keys(s: State, mut v: ui.View<Msg>, ci: u64, li: u64, kind: sheaf.CellType, cols: u64) {
     let _ = s
     v.on_key(.Enter, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Enter })
     v.on_key(.Backspace, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Backspace })
     v.on_key(.Delete, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Delete })
-    v.on_key(.Up, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Up })
-    v.on_key(.Down, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Down })
+    v.on_key(.Up, ui.Mods {}, Msg.LineMove { cell: ci, line: li, up: true, cols })
+    v.on_key(.Down, ui.Mods {}, Msg.LineMove { cell: ci, line: li, up: false, cols })
     v.on_key(.Tab, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Tab })
     v.on_key(.Tab, ui.Mods { shift: true }, Msg.LineKey { cell: ci, line: li, key: .ShiftTab })
     v.on_key(.Escape, ui.Mods {}, Msg.LineKey { cell: ci, line: li, key: .Escape })

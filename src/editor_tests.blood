@@ -1,0 +1,98 @@
+namespace sheaf.editor_tests
+
+// "alpha beta gamma delta" wrapped at 10 characters: rows start at bytes 0, 6, 11 and 17
+// ("alpha ", "beta ", "gamma ", "delta").
+const LONG: str = "alpha beta gamma delta"
+
+test "editor: caret rows, row offsets and words of a wrapped line" {
+    assert sheaf.app.wrap_cols(LONG, 10) == [0, 6, 11, 17]
+    assert sheaf.app.caret_row(LONG, 10, 0) == (0, 0)
+    assert sheaf.app.caret_row(LONG, 10, 5) == (0, 5)
+    // A caret on a row boundary starts the next row.
+    assert sheaf.app.caret_row(LONG, 10, 6) == (1, 0)
+    assert sheaf.app.caret_row(LONG, 10, 8) == (1, 2)
+    assert sheaf.app.caret_row(LONG, 10, 22) == (3, 5)
+    assert sheaf.app.caret_row("héllo wörld", 6, 3) == (0, 2)
+
+    assert sheaf.app.row_col_offset(LONG, 10, 1, 2) == 8
+    // Past a wrapped row's end lands before its trailing space; past the last row, at the end.
+    assert sheaf.app.row_col_offset(LONG, 10, 0, 99) == 5
+    assert sheaf.app.row_col_offset(LONG, 10, 3, 99) == 22
+    assert sheaf.app.row_col_offset(LONG, 10, 9, 1) == 18
+
+    assert sheaf.app.word_at("foo_bar, baz", 2) == (0, 7)
+    assert sheaf.app.word_at("foo_bar, baz", 7) == (7, 8)
+    assert sheaf.app.word_at("foo_bar, baz", 8) == (8, 9)
+    assert sheaf.app.word_at("foo_bar, baz", 12) == (9, 12)
+    assert sheaf.app.word_at("héllo wörld", 2) == (0, 6)
+    assert sheaf.app.word_at("", 0) == (0, 0)
+}
+
+test "editor: the edited line moves, selects and drags by visual rows" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let _ = lib.create_page(sheaf.NewPage { title: "Wrap", cells: [sheaf.NewCell { kind: .Markdown, content: "$LONG\nshort" }] })?
+        let app = sheaf.app.State {}
+        sheaf.app.load(lib, mut app, sheaf.Settings { auto_timestamp: false })
+        let cmds = ui.Cmds<sheaf.app.Msg>.new()
+        assert app.cells[0].lines[0].value == LONG
+
+        // Up and Down keep the column across the rows of one line, then leave it.
+        sheaf.app.focus_line(mut app, 0, 0, 8, mut cmds)
+        sheaf.app.update(lib, mut app, .LineMove { cell: 0, line: 0, up: true, cols: 10 }, mut cmds)
+        assert app.edit_line == 0 && app.cells[0].lines[0].selection.caret == 2
+        sheaf.app.update(lib, mut app, .LineMove { cell: 0, line: 0, up: true, cols: 10 }, mut cmds)
+        assert app.edit_line == 0 && app.cells[0].lines[0].selection.caret == 0
+        sheaf.app.focus_line(mut app, 0, 0, 8, mut cmds)
+        sheaf.app.update(lib, mut app, .LineMove { cell: 0, line: 0, up: false, cols: 10 }, mut cmds)
+        assert app.cells[0].lines[0].selection.caret == 13
+        sheaf.app.update(lib, mut app, .LineMove { cell: 0, line: 0, up: false, cols: 10 }, mut cmds)
+        assert app.cells[0].lines[0].selection.caret == 19
+        sheaf.app.update(lib, mut app, .LineMove { cell: 0, line: 0, up: false, cols: 10 }, mut cmds)
+        assert app.edit_line == 1 && app.cells[0].lines[1].selection.caret == 2
+        // Up from the next line lands on this line's last row.
+        sheaf.app.update(lib, mut app, .LineMove { cell: 0, line: 1, up: true, cols: 10 }, mut cmds)
+        assert app.edit_line == 0 && app.cells[0].lines[0].selection.caret == 19
+
+        // A double click selects a word, a triple click the line.
+        sheaf.app.update(lib, mut app, .LineClick { cell: 0, line: 0, x: 2.0, y: 1.5, cw: 1.0, lh: 1.0, cols: 10, clicks: 2, shift: false }, mut cmds)
+        assert app.cells[0].lines[0].selection.anchor == 6 && app.cells[0].lines[0].selection.caret == 10
+        assert !app.line_drag
+        sheaf.app.update(lib, mut app, .LineClick { cell: 0, line: 0, x: 2.0, y: 1.5, cw: 1.0, lh: 1.0, cols: 10, clicks: 3, shift: false }, mut cmds)
+        assert app.cells[0].lines[0].selection.anchor == 0 && app.cells[0].lines[0].selection.caret == 22
+
+        // A press places the caret; moves while it is held select across rows; release ends it.
+        sheaf.app.update(lib, mut app, .LineClick { cell: 0, line: 0, x: 0.0, y: 0.5, cw: 1.0, lh: 1.0, cols: 10, clicks: 1, shift: false }, mut cmds)
+        assert app.line_drag && app.cells[0].lines[0].selection.caret == 0
+        sheaf.app.update(lib, mut app, .LineDrag { cell: 0, line: 0, x: 4.0, y: 2.5, cw: 1.0, lh: 1.0, cols: 10 }, mut cmds)
+        assert app.cells[0].lines[0].selection.anchor == 0 && app.cells[0].lines[0].selection.caret == 15
+        sheaf.app.update(lib, mut app, .LineDragEnd, mut cmds)
+        sheaf.app.update(lib, mut app, .LineDrag { cell: 0, line: 0, x: 1.0, y: 0.5, cw: 1.0, lh: 1.0, cols: 10 }, mut cmds)
+        assert !app.line_drag && app.cells[0].lines[0].selection.caret == 15
+        // Shift-click extends from the anchor.
+        sheaf.app.update(lib, mut app, .LineClick { cell: 0, line: 0, x: 1.0, y: 3.5, cw: 1.0, lh: 1.0, cols: 10, clicks: 1, shift: true }, mut cmds)
+        assert app.cells[0].lines[0].selection.anchor == 0 && app.cells[0].lines[0].selection.caret == 18
+
+        // The caret shows only while the edited line's field has focus.
+        assert app.line_focused
+        sheaf.app.update(lib, mut app, .LineFocus { cell: 0, line: 1, on: false }, mut cmds)
+        assert app.line_focused
+        sheaf.app.update(lib, mut app, .LineFocus { cell: 0, line: 0, on: false }, mut cmds)
+        assert !app.line_focused
+
+        // The wrapped line, its selection and caret draw, and its hidden field takes focus and typing.
+        let w = ui.Scene.open_in<sheaf.app.Msg>(1, 4096, 1320.0, 820.0)
+        let sh = ui.Window.headless(.Light)
+        let text = ui.OutlineText {}
+        sheaf.app.focus_line(mut app, 0, 0, 22, mut cmds)
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        w.input_with(mut app, .Focus(sheaf.app.line_id(0, 0)), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert w.eph.focus == sheaf.app.line_id(0, 0)
+        w.input_with(mut app, .Commit { text: " epsilon" }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
+        assert app.cells[0].lines[0].value == "$LONG epsilon"
+        assert app.line_focused
+    }
+}

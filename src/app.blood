@@ -93,9 +93,14 @@ pub struct State {
     cells: Vec<CellView> = []
     /// The cell the sticky toolbar acts on.
     active: u64 = 0
-    /// The line being edited (shown as a text field); `NO_CELL` when none.
+    /// The line being edited; `NO_CELL` when none. It is drawn wrapped like the other lines,
+    /// with its own caret and selection, over a hidden text field that takes the typing.
     edit_cell: u64 = NO_CELL
     edit_line: u64 = 0
+    /// Whether the edited line's field holds keyboard focus, so its caret shows.
+    line_focused: bool = false
+    /// A mouse selection is being dragged across the edited line.
+    line_drag: bool = false
     mode: Mode = Mode.Split
     menu: Menu = Menu.None
     modal: Modal = Modal.None
@@ -171,7 +176,16 @@ pub enum Msg {
     RemoveTag(str)
     Line { cell: u64, line: u64, change: ui.FieldChange }
     LineKey { cell: u64, line: u64, key: Key }
-    LineClick { cell: u64, line: u64, x: f32, y: f32, cw: f32, lh: f32, cols: u64 }
+    /// A press on a line's text at `(x, y)` in a line wrapped at `cols` characters `cw` wide
+    /// and `lh` tall: `clicks` 2 selects a word and 3 the line; `shift` extends the selection.
+    LineClick { cell: u64, line: u64, x: f32, y: f32, cw: f32, lh: f32, cols: u64, clicks: u32, shift: bool }
+    /// The pointer moved while a selection drag on the edited line was held.
+    LineDrag { cell: u64, line: u64, x: f32, y: f32, cw: f32, lh: f32, cols: u64 }
+    LineDragEnd
+    /// The edited line's field gained or lost keyboard focus.
+    LineFocus { cell: u64, line: u64, on: bool }
+    /// Up or Down on the edited line: moves a visual row in a line wrapped at `cols`.
+    LineMove { cell: u64, line: u64, up: bool, cols: u64 }
     Activate(u64)
     SetLanguage(str)
     AddCell { at: u64, kind: sheaf.CellType }
@@ -324,7 +338,7 @@ pub fn editor_id() -> ui.Id { ui.key("root").child("app").child("ws").child("bod
 
 /// The id of a line field.
 pub fn line_id(cell: u64, line: u64) -> ui.Id {
-    editor_id().child("mid").child("cells").child("w$cell").child("c$cell").child("body").child("lines").child("r$line").child("l$line")
+    editor_id().child("mid").child("cells").child("w$cell").child("c$cell").child("body").child("lines").child("r$line").child("d").child("ed").child("l$line")
 }
 
 pub fn search_id() -> ui.Id { ui.key("root").child("app").child("list").child("head").child("search").child("f") }
@@ -348,7 +362,52 @@ pub fn focus_line(mut s: State, cell: u64, line: u64, col: u64, mut cmds: ui.Cmd
     s.edit_cell = cell
     s.edit_line = l
     s.active = cell
+    s.line_focused = true
+    s.line_drag = false
     cmds.focus(line_id(cell, l))
+}
+
+/// The visual row the caret at byte `caret` sits on in `s` wrapped at `cols` characters, and
+/// its column in characters from that row's start. A caret on a row boundary starts the next row.
+pub fn caret_row(s: str, cols: u64, caret: u64) -> (u64, u64) {
+    let rows = wrap_cols(s, cols)
+    let at = if caret > s.len() { s.len() } else { caret }
+    let row: u64 = 0
+    for k in 0..rows.len() { if rows[k] <= at { row = k } }
+    let col: u64 = 0
+    for i in rows[row]..at { if (s.byte(i) & 0xC0u8) != 0x80u8 { col += 1 } }
+    (row, col)
+}
+
+/// The byte offset at character column `col` of visual row `row` (both clamped) of `s`
+/// wrapped at `cols` characters.
+pub fn row_col_offset(s: str, cols: u64, row: u64, col: u64) -> u64 {
+    click_offset(s, col.to_f32(), row.to_f32() + 0.5, 1.0, 1.0, cols)
+}
+
+/// The word (a run of letters, digits and `_`), run of spaces or run of other symbols
+/// around byte `at` of `s`, as a byte range.
+pub fn word_at(s: str, at: u64) -> (u64, u64) {
+    if s.is_empty() { return (0, 0) }
+    let i = snap_char(s, if at >= s.len() { s.len() - 1 } else { at })
+    let kind = char_class(s.byte(i))
+    let a = i
+    while a > 0 {
+        let p = snap_char(s, a - 1)
+        if char_class(s.byte(p)) != kind { break }
+        a = p
+    }
+    let b = i
+    while b < s.len() && char_class(s.byte(b)) == kind {
+        b += 1
+        while b < s.len() && (s.byte(b) & 0xC0u8) == 0x80u8 { b += 1 }
+    }
+    (a, b)
+}
+
+/// 0 for a space or tab, 1 for a word character (any non-ASCII lead byte counts as one), 2 otherwise.
+priv fn char_class(c: u8) -> u8 {
+    if c == ' ' || c == '\t' { 0 } else if c >= 0x80u8 || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { 1 } else { 2 }
 }
 
 /// Moves `at` back to the start of the UTF-8 scalar it falls in.
@@ -816,11 +875,58 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
             if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
             line_key(lib, mut s, cell, line, key, mut cmds)?
         }
-        .LineClick { cell, line, x, y, cw, lh, cols } => {
+        .LineClick { cell, line, x, y, cw, lh, cols, clicks, shift } => {
             if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
-            let off = click_offset(s.cells[cell].lines[line].value, x, y, cw, lh, cols)
+            let text = s.cells[cell].lines[line].value.clone()
+            let off = snap_char(text, click_offset(text, x, y, cw, lh, cols))
             s.menu = Menu.None
-            focus_line(mut s, cell, line, off, mut cmds)
+            let editing = s.edit_cell == cell && s.edit_line == line
+            if clicks >= 3 {
+                focus_line(mut s, cell, line, 0, mut cmds)
+                s.cells[cell].lines[line].select(0, text.len())
+            } else if clicks == 2 {
+                focus_line(mut s, cell, line, off, mut cmds)
+                let (a, b) = word_at(text, off)
+                s.cells[cell].lines[line].select(a, b)
+            } else if shift && editing {
+                let anchor = s.cells[cell].lines[line].selection.anchor
+                s.cells[cell].lines[line].select(anchor, off)
+                s.line_drag = true
+            } else {
+                focus_line(mut s, cell, line, off, mut cmds)
+                s.line_drag = true
+            }
+        }
+        .LineDrag { cell, line, x, y, cw, lh, cols } => {
+            if !s.line_drag || s.edit_cell != cell || s.edit_line != line || cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
+            let off = snap_char(s.cells[cell].lines[line].value, click_offset(s.cells[cell].lines[line].value, x, y, cw, lh, cols))
+            let anchor = s.cells[cell].lines[line].selection.anchor
+            s.cells[cell].lines[line].select(anchor, off)
+        }
+        .LineDragEnd => s.line_drag = false
+        .LineFocus { cell, line, on } => {
+            if s.edit_cell == cell && s.edit_line == line { s.line_focused = on }
+        }
+        .LineMove { cell, line, up, cols } => {
+            if cell >= s.cells.len() || line >= s.cells[cell].lines.len() { return }
+            let text = s.cells[cell].lines[line].value.clone()
+            let (row, col) = caret_row(text, cols, s.cells[cell].lines[line].selection.caret)
+            let last_row = wrap_cols(text, cols).len() - 1
+            if up && row > 0 {
+                focus_line(mut s, cell, line, row_col_offset(text, cols, row - 1, col), mut cmds)
+            } else if !up && row < last_row {
+                focus_line(mut s, cell, line, row_col_offset(text, cols, row + 1, col), mut cmds)
+            } else if up && line > 0 {
+                let prev = s.cells[cell].lines[line - 1].value.clone()
+                let prev_last = wrap_cols(prev, cols).len() - 1
+                focus_line(mut s, cell, line - 1, row_col_offset(prev, cols, prev_last, col), mut cmds)
+            } else if !up && line + 1 < s.cells[cell].lines.len() {
+                let next = s.cells[cell].lines[line + 1].value.clone()
+                focus_line(mut s, cell, line + 1, row_col_offset(next, cols, 0, col), mut cmds)
+            } else {
+                // Into the next or previous cell, or to the start or end of the first or last line.
+                line_key(lib, mut s, cell, line, if up { Key.Up } else { Key.Down }, mut cmds)?
+            }
         }
         .Activate(cell) => {
             if cell < s.cells.len() { s.active = cell }

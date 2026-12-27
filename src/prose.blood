@@ -707,9 +707,11 @@ priv fn merge(toks: Vec<Tok>) -> Vec<Tok> {
     out
 }
 
-/// Draws the visual rows `[from, to)` of one coloured source line.
-pub fn draw_tokens(mut v: ui.View<Msg>, key: str, line: str, toks: Vec<Tok>, from: u64, to: u64, size: f32, lh: f32, c: CodeColors) {
+/// Draws the visual row `[from, to)` of one coloured source line, over `marks` (a caret or
+/// selection, in the row's local points).
+pub fn draw_tokens(mut v: ui.View<Msg>, key: str, line: str, toks: Vec<Tok>, from: u64, to: u64, size: f32, lh: f32, c: CodeColors, marks: [ui.PaintRect]) {
     v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(lh), align: .Center }) { mut v =>
+        for mk in marks { let _ = v.paint_rect(mk) }
         if from >= to { v.text("e", " ", ts(mut v, mono(size), c.fg)) }
         for k in 0..toks.len() {
             let t = toks[k]
@@ -748,7 +750,7 @@ pub fn colored_lines(mut v: ui.View<Msg>, key: str, src: str, lang: str, size: f
                 v.col("c", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                     for r in 0..rows.len() {
                         let to = if r + 1 < rows.len() { rows[r + 1] } else { line.len() }
-                        draw_tokens(mut v, "r$r", line, merged, rows[r], to, size, lh, c)
+                        draw_tokens(mut v, "r$r", line, merged, rows[r], to, size, lh, c, [])
                     }
                 }
             }
