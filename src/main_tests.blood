@@ -1,0 +1,10 @@
+namespace sheaf.main_tests
+
+test "library_arg skips the UI shell's flags" {
+    assert sheaf.library_arg([]) == .None
+    assert sheaf.library_arg(["notes.sheaf"]) == .Some("notes.sheaf")
+    assert sheaf.library_arg(["--headless-render", "out.png", "--frames", "30"]) == .None
+    assert sheaf.library_arg(["--headless-render", "out.png", "--frames", "30", "lib.sheaf"]) == .Some("lib.sheaf")
+    assert sheaf.library_arg(["--headless-daemon", "lib.sheaf"]) == .Some("lib.sheaf")
+    assert sheaf.library_arg(["lib.sheaf", "--frames", "5"]) == .Some("lib.sheaf")
+}

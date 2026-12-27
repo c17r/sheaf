@@ -12,7 +12,7 @@ pub fn main() -> u8 {
             let _ = try { std.os.eprint("sheaf: no display to open a window on (WAYLAND_DISPLAY and DISPLAY are unset)\n")?; true } catch { std.os.Errno { .. } => false }
             return 1
         }
-        let raw = if args.len() > 0 { args[0].clone() } else { settings.last_library ?? sheaf.default_library_path() }
+        let raw = sheaf.library_arg(args) ?? (settings.last_library ?? sheaf.default_library_path())
         let path = sheaf.library_file_name(sheaf.resolve_path(raw))
         let lib = try { sheaf.Library.open(path, .None, true)? } catch {
             sheaf.SqlError { code, message } => {
@@ -38,9 +38,22 @@ pub fn main() -> u8 {
     }
 }
 
+/// The library path given on the command line: the first argument that is not one of the
+/// UI shell's own flags (`--headless-render PATH`, `--frames N`, `--headless-daemon`) or
+/// another `--` option.
+pub fn library_arg(args: [str]) -> Option<str> {
+    loop (i: u64 = 0) {
+        if i >= args.len() { break .None }
+        let a = args[i].clone()
+        if a == "--headless-render" || a == "--frames" { continue(i + 2) }
+        if a.starts_with("--") { continue(i + 1) }
+        break .Some(a)
+    }
+}
+
 /// Whether a Linux window can open: a Wayland or X11 display, or the UI's offscreen
-/// `--headless-render` mode.
+/// `--headless-render` / `--headless-daemon` modes.
 priv fn has_display(args: [str]) -> bool needs { std.sys.Env } {
-    for a in args { if a == "--headless-render" { return true } }
+    for a in args { if a == "--headless-render" || a == "--headless-daemon" { return true } }
     !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() || !(std.sys.Env.var("DISPLAY") ?? "").is_empty()
 }
