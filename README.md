@@ -9,7 +9,7 @@ library file directly through the system SQLite (WAL, FTS5).
 
 ## Build and run
 
-Requires Blood 0.0.25 (the version `package.lock` pins) and the system `libsqlite3`. Builds on
+Requires Blood 0.0.26 (the version `package.lock` pins) and the system `libsqlite3`. Builds on
 macOS and Linux.
 
 - **macOS:** Xcode Command Line Tools 16.3 or newer; SQLite ships with the system.

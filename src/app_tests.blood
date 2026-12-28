@@ -43,7 +43,7 @@ test "editor: typing, PlainTasks keys, line splitting and persistence" {
         w.input_with(mut app, .Focus(sheaf.app.line_id(0, 1)), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
         let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
         assert w.eph.focus == sheaf.app.line_id(0, 1)
-        let _ = w.edit_field_with(mut app, sheaf.app.line_id(0, 1), ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 11, caret: 11 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.edit_field_with(mut app, sheaf.app.line_id(0, 1), ui.FieldChange { operation: .Select, selection: ui.doc.Selection { anchor: 11, caret: 11 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
         w.input_with(mut app, .Commit { text: " @high" }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
         let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
         assert app.cells[0].lines[1].value == "  ☐ first @high"
@@ -82,7 +82,7 @@ test "editor: typing, PlainTasks keys, line splitting and persistence" {
 
         // Backspace at the start of a line joins it to the previous one.
         let before = app.cells[0].lines.len()
-        let _ = w.edit_field_with(mut app, sheaf.app.line_id(0, focus_line), ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: 0 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.edit_field_with(mut app, sheaf.app.line_id(0, focus_line), ui.FieldChange { operation: .Select, selection: ui.doc.Selection { anchor: 0, caret: 0 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
         w.input_with(mut app, .Key { key: .Backspace }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
         let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
         assert app.cells[0].lines.len() == before - 1
@@ -109,7 +109,7 @@ test "editor: typing, PlainTasks keys, line splitting and persistence" {
 
         // Renaming the page updates the list and the database.
         w.input_with(mut app, .Focus(sheaf.app.title_id()), sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
-        let _ = w.edit_field_with(mut app, sheaf.app.title_id(), ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: 4 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
+        let _ = w.edit_field_with(mut app, sheaf.app.title_id(), ui.FieldChange { operation: .Select, selection: ui.doc.Selection { anchor: 0, caret: 4 } }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
         w.input_with(mut app, .Commit { text: "Roadmap" }, sheaf.app.draw) { mut s, move m, move c => sheaf.app.update(lib, mut s, move m, mut c); move c }
         let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
         assert app.pages[0].title == "Roadmap"

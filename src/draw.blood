@@ -8,7 +8,7 @@ pub const BRAND_X: f32 = 70.0
 
 pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Sheaf", ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size { w: 1320.0, h: 820.0 }, min: .Some(ui.app.Size { w: 960.0, h: 560.0 }) }
+        kind: .Standard { initial_size: ui.Size { w: 1320.0, h: 820.0 }, min: .Some(ui.Size { w: 960.0, h: 560.0 }) }
         theme: if s.dark { .Dark } else { .Light }
     })
 }
