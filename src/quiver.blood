@@ -37,17 +37,7 @@ priv fn timestamp_field(src: str, key: str, fallback: i64) -> i64 {
     if v < 1.0e12 { (v * 1000.0 + 0.5).to_i64() } else { (v + 0.5).to_i64() }
 }
 
-priv fn base_of(path: str) -> str {
-    let p = std.text.trim_end_matches_slash(path)
-    let slash = std.text.rfind(p, "/") ?? std.u64.MAX
-    if slash == std.u64.MAX { p } else { p[slash + 1..p.len()].clone() }
-}
-
-priv fn std.text.trim_end_matches_slash(p: str) -> str {
-    let e = p.len()
-    while e > 1 && p.byte(e - 1) == '/' { e -= 1 }
-    p[0..e].clone()
-}
+priv fn base_of(path: str) -> str { path_file_name(path) }
 
 /// `s` with `%XX` escapes decoded (invalid escapes kept as typed).
 pub fn percent_decode(s: str) -> str {
@@ -231,7 +221,7 @@ priv fn import_notebook(lib: Library, dir: str, mut r: ImportResult)
 /// Imports from a Quiver folder. Fails `ImportError` when the path is not a folder.
 pub fn import_quiver(lib: Library, source: str) -> ImportResult
     needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SqlError, ImportError } {
-    let path = std.text.trim_end_matches_slash(source)
+    let path = std.path.trim_dir_in(std.path.host_flavor(), source)
     let st = std.sys.Fs.stat(path) catch { _ => fail ImportError { message: "Path not found: $path" } }
     if !(st.kind == std.sys.FileKind.Dir) {
         fail ImportError { message: "Quiver import expects a .qvlibrary, .qvnotebook, or .qvnote folder: $path" }

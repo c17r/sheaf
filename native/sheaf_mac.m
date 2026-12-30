@@ -45,6 +45,18 @@ int64_t sheaf_native_take(uint8_t *out, size_t cap) {
     return (int64_t)g_len;
 }
 
+// Startup errors only go to standard error here.
+void sheaf_native_alert(const uint8_t *text, size_t len) {
+    (void)text;
+    (void)len;
+}
+
+// Only Windows moves Documents and Downloads out of the home folder.
+int64_t sheaf_native_known_folder(int32_t which) {
+    (void)which;
+    return keep(NULL, 0);
+}
+
 // Runs the open panel as a sheet on the key window (a free-standing panel when there is none).
 // Leaves the chosen paths, one per line, in the result buffer; 0 when cancelled.
 int64_t sheaf_native_pick_files(int32_t multiple) {

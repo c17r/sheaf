@@ -1,14 +1,17 @@
-/// The main loop's native work (`native/sheaf_mac.m` on macOS, `linux.blood` elsewhere): the
+/// The main loop's native work (`native/sheaf_mac.m` on macOS, `native/sheaf_win.c`
+/// on Windows, `linux.blood` on Linux): the
 /// open panel and pasteboard for attaching files, the clipboard's text, and decoding attachment
 /// images for the preview. `update` only records an
 /// `Ask`; `pump` runs between UI turns, where AppKit can run a panel, and sends the result
 /// back as a message.
 namespace sheaf.app
 
-/// The C functions in `native/sheaf_mac.m` (stubs elsewhere). Results land in one shared buffer
+/// The C functions in `native/sheaf_mac.m` and `native/sheaf_win.c` (stubs on Linux). Results land in one shared buffer
 /// that `take` copies out.
 pub extern service Platform {
     fn take(mut out: [u8]) -> i64 = "sheaf_native_take"
+    fn alert(text: [u8]) -> () = "sheaf_native_alert"
+    fn known_folder(which: i32) -> i64 = "sheaf_native_known_folder"
     fn pick_files(multiple: i32) -> i64 = "sheaf_native_pick_files"
     fn pasteboard_files() -> i64 = "sheaf_native_pasteboard_files"
     fn pasteboard_image() -> i64 = "sheaf_native_pasteboard_image"
@@ -26,6 +29,21 @@ priv fn take_bytes(n: i64) -> Vec<u8> needs { Platform } {
     let buf = Vec.zeroed_u8(n.to_u64())
     let _ = Platform.take(mut buf)
     buf
+}
+
+/// Shows why a library could not be opened at startup, on Windows when nothing else would: an app
+/// started from Explorer has nowhere to print.
+pub fn alert_cannot_open(path: str, reason: str) needs { Platform } {
+    let text = "Sheaf could not open this library:\n\n$path\n\nReason: $reason.\n\nIf it is on another drive, connect the drive and start Sheaf again. To open a different library, drag its .sheaf file onto the Sheaf program."
+    Platform.alert(std.bytes.of_str(text))
+}
+
+/// The Documents and Downloads folders Windows reports; empty elsewhere, where they are in the
+/// home folder.
+pub fn known_folders() -> (str, str) needs { Platform } {
+    let docs = std.text.from_utf8_lossy(take_bytes(Platform.known_folder(0)).view_of())
+    let downloads = std.text.from_utf8_lossy(take_bytes(Platform.known_folder(1)).view_of())
+    (docs, downloads)
 }
 
 /// Reads the files at `paths` (one per line) for attaching; unreadable ones are reported.
@@ -52,7 +70,7 @@ pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     let msg: Option<Msg> = match ask {
         .None => .None
         .Pick { cell, line, col, at_caret } => {
-            let chosen: Option<str> = if std.os.macos() {
+            let chosen: Option<str> = if !std.os.linux() {
                 let n = Platform.pick_files(0)
                 if n == -2 { .Some("") } else if n <= 0 { .None } else { .Some(std.text.from_utf8_lossy(take_bytes(n).view_of())) }
             } else {
@@ -66,7 +84,7 @@ pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Ma
                 .None => .None
                 .Some(paths) => {
                     if paths.is_empty() {
-                        .Some(Msg.Notice(if std.os.macos() { "Attaching files is not available on this platform yet" } else { "Attaching files needs zenity or kdialog installed" }))
+                        .Some(Msg.Notice(if std.os.linux() { "Attaching files needs zenity or kdialog installed" } else { "Could not open the file chooser" }))
                     } else {
                         let files: Vec<sheaf.NewFile> = []
                         let failed: Vec<str> = []
@@ -84,7 +102,7 @@ pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Ma
             let files: Vec<sheaf.NewFile> = []
             let failed: Vec<str> = []
             if accepts_files(s, cell) {
-                let paths = if std.os.macos() {
+                let paths = if !std.os.linux() {
                     let n = Platform.pasteboard_files()
                     if n > 0 { std.text.from_utf8_lossy(take_bytes(n).view_of()) } else { "" }
                 } else {
@@ -93,7 +111,7 @@ pub fn pump(mut lib: sheaf.Library, mut s: State, mut r: ui.app.Runner<ui.app.Ma
                 if !paths.is_empty() {
                     read_files(paths, mut files, mut failed)
                 } else {
-                    let png: Option<Vec<u8>> = if std.os.macos() {
+                    let png: Option<Vec<u8>> = if !std.os.linux() {
                         let m = Platform.pasteboard_image()
                         if m > 0 { .Some(take_bytes(m)) } else { .None }
                     } else {

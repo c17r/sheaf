@@ -35,8 +35,33 @@ test "recent libraries move to the front and cap at 15" {
     assert s.last_library == .Some("/l10.sheaf")
 }
 
+@target(os: "windows")
+test "Windows paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("USERPROFILE", "C:\\Users\\me")
+        assert sheaf.resolve_path(sheaf.default_library_path("")) == "C:\\Users\\me\\Documents\\Sheaf\\Personal.sheaf"
+        assert sheaf.resolve_path(sheaf.default_library_path("D:\\OneDrive\\Documents")) == "D:\\OneDrive\\Documents\\Sheaf\\Personal.sheaf"
+        assert sheaf.resolve_path("~\\Work.sheaf") == "C:\\Users\\me\\Work.sheaf"
+        assert sheaf.resolve_path("D:\\Notes\\Work.sheaf") == "D:\\Notes\\Work.sheaf"
+    }
+    assert sheaf.path_file_name("D:\\Notes\\shot.png") == "shot.png"
+    assert sheaf.path_file_name("D:/Notes/shot.png") == "shot.png"
+    assert sheaf.scratch_file_name("a\\..\\b?.bat") == "a_.._b_.bat"
+}
+
 test "library file names" {
     assert sheaf.library_file_name(" Work ") == "Work.sheaf"
     assert sheaf.library_file_name("notes.db") == "notes.db"
     assert sheaf.library_file_name(":memory:") == ":memory:"
+}
+
+@target(os: "windows")
+test "Windows code fonts: JetBrains Mono when installed, else Consolas" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LOCALAPPDATA", "/local")
+        assert sheaf.app.extra_fonts()[0] == (sheaf.app.FACE_CODE, "Consolas", 0u8)
+        std.sys.Fs.make_dir_all("/local/Microsoft/Windows/Fonts")?
+        std.sys.Fs.write("/local/Microsoft/Windows/Fonts/JetBrainsMono-Regular.ttf", std.bytes.of_str("x"))?
+        assert sheaf.app.extra_fonts()[0] == (sheaf.app.FACE_CODE, "JetBrains Mono", 0u8)
+    }
 }

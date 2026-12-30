@@ -9,8 +9,8 @@ library file directly through the system SQLite (WAL, FTS5).
 
 ## Build and run
 
-Requires Blood 0.0.28 (the version `package.lock` pins) and the system `libsqlite3`. Builds on
-macOS and Linux.
+Requires Blood 0.0.28 (the version `package.lock` pins) and the system SQLite. Builds on macOS,
+Linux and Windows.
 
 - **macOS:** Xcode Command Line Tools 16.3 or newer; SQLite ships with the system.
 - **Linux** (package names for Ubuntu/Debian): `clang` (19 or newer) and `libsqlite3-dev` build
@@ -21,6 +21,9 @@ macOS and Linux.
   `/usr/local/include/webgpu/` and `libwgpu_native.so` in `/usr/local/lib/`. Attaching files uses
   `zenity` (or `kdialog`) for the file chooser and `wl-paste` (Wayland, from `wl-clipboard`) or
   `xclip` (X11) to read copied files and screenshots; links and files open with `xdg-open`.
+- **Windows** (10 or 11, x86-64): Clang 16 or newer with `lld-link`, the MSVC C++ Build Tools and
+  the Windows SDK. SQLite is the `winsqlite3` that ships with Windows, so
+  there is nothing else to install.
 
 ```bash
 blood build -o bin/sheaf
@@ -72,11 +75,14 @@ carry over unchanged.
   and light and dark themes follow the browser build closely. On Linux the window uses the
   desktop's sans-serif font, JetBrains Mono or DejaVu Sans Mono for code, Unicode stand-ins for the
   SF Symbols icons, and Ctrl in place of ⌘; the System theme follows the desktop's dark-mode
-  setting (the freedesktop portal, else GNOME's).
+  setting (the freedesktop portal, else GNOME's). On Windows it uses Segoe UI, JetBrains Mono or
+  Consolas for code, Cambria for math, the same icon stand-ins and Ctrl; the System theme follows
+  the Windows app mode.
 - **Attachments:** **Attach** (Markdown cells) and the photo button (Text cells) store any file
-  inside the library, and ⌘V does the same for files copied in the Finder (or a Linux file manager)
+  inside the library, and ⌘V does the same for files copied in the Finder (or Explorer, or a Linux file manager)
   or a copied screenshot.
   Images show in the preview; clicking a file link opens it in its default app.
+  Files that can run code (programs, scripts, installers, shortcuts) ask for confirmation first.
 - **Import and export:** import a Quiver `.qvlibrary`, `.qvnotebook` or `.qvnote` folder,
   attachments included. Export a page to Markdown or to standalone HTML (attachments inlined as
   base64), or a whole book to Markdown. Exports go to `~/Downloads`.
@@ -93,9 +99,9 @@ Other shortcuts: `⌘N` new page, `⌘⇧T` Tasks view.
   Mermaid or KaTeX, so complex diagrams and rare commands can look different.
 - **Other:** printing is replaced by **Export Book**. Library paths are typed rather than picked in
   a file browser, and the settings sliders are set by clicking.
-- **Linux:** attached images decode in Blood (PNG, JPEG, GIF, WebP, BMP, QOI), so HEIC and TIFF
-  show as file links and photos ignore their EXIF rotation. The window does not redraw while the
-  file chooser is open.
+- **Linux and Windows:** attached images decode in Blood (PNG, JPEG, GIF, WebP, BMP, QOI), so HEIC and TIFF
+  show as file links and photos ignore their EXIF rotation. On Linux the window does not
+  redraw while the file chooser is open.
 
 ## Layout
 
@@ -107,7 +113,7 @@ Other shortcuts: `⌘N` new page, `⌘⇧T` Tasks view.
 | `src/look.blood` | Palettes, fonts and shared styles |
 | `src/store.blood`, `src/seed.blood`, `src/model.blood` | Library schema, queries and starter content |
 | `src/sql.blood`, `native/sheaf_sqlite.c` | Thin FFI binding to the system SQLite |
-| `src/attach.blood`, `src/native.blood`, `native/sheaf_mac.m` | Attachments and the clipboard: the open panel, pasteboard and image decoding (AppKit/ImageIO on macOS) |
+| `src/attach.blood`, `src/native.blood`, `native/sheaf_mac.m`, `native/sheaf_win.c` | Attachments and the clipboard: the open panel, pasteboard and image decoding (AppKit/ImageIO on macOS; the open dialog and clipboard on Windows) |
 | `src/linux.blood` | The Linux side: file chooser, clipboard files and images, image decoding (`pkg/image`), fonts and icons |
 | `src/tasks.blood` | PlainTasks parsing, toggling, archiving, dates and completion |
 | `src/export.blood`, `src/quiver.blood`, `src/render.blood` | Export, Quiver import, Markdown parsing for the preview |

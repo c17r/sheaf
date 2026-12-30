@@ -330,7 +330,7 @@ pub fn safe_file_name(title: str, ext: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..title.len() {
         let b = title.byte(i)
-        if b == '/' || b == '\\' || b == ':' || b < 32 { out.push_byte('-') } else { out.push_byte(b) }
+        if b == '/' || b == '\\' || b == ':' || b < 32 || (std.os.windows() && windows_refuses(b)) { out.push_byte('-') } else { out.push_byte(b) }
     }
     let n = std.text.trim(std.text.from_utf8_lossy(out.view_of()))
     "${if n.is_empty() { "page" } else { n }}.$ext"

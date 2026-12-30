@@ -64,6 +64,10 @@ test "imports Quiver notebooks, notes, all cell types, tags, trash and resources
         assert html.contains("<h1>API Overview</h1>")
         assert html.contains("print(&quot;hello&quot;)")
 
+        // A pasted folder path may end in the host's separator.
+        let sep = if std.os.windows() { "\\" } else { "/" }
+        assert sheaf.import_quiver(lib, "$eng$sep")?.pages_imported == 1
+
         let missing = try { let _ = sheaf.import_quiver(lib, std.path.join(root.path(), "nope"))?; "" } catch { sheaf.ImportError { message } => message, sheaf.SqlError { message, .. } => message }
         assert missing.contains("Path not found")
     }
@@ -95,4 +99,26 @@ test "rich text converts to lines and back" {
     assert sheaf.html_to_text("<p>a &lt;b&gt;</p><p><br></p><p>c</p>") == "a <b>\n\nc"
     assert sheaf.text_to_html("a <b>\n\nc") == "<p>a &lt;b&gt;</p><p><br></p><p>c</p>"
     assert sheaf.safe_file_name("a/b: c", "md") == "a-b- c.md"
+}
+
+test "exports go to the Downloads folder under a name the system takes" {
+    provide { sheaf.Sql, std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("sheaf-export")?
+        defer std.test.TempDir.close_quiet(move root)
+        let lib = sheaf.Library.open(":memory:", .None, false)?
+        defer lib.close()
+        let _ = lib.create_page(sheaf.NewPage { title: "What's <next>? \"a|b\" *", cells: [sheaf.NewCell { kind: .Markdown, content: "x" }] })?
+        let app = sheaf.app.State { downloads_dir: root.path() }
+        sheaf.app.load(lib, mut app, sheaf.Settings {})
+        let cmds = ui.Cmds<sheaf.app.Msg>.new()
+        sheaf.app.update(lib, mut app, .ExportMd, mut cmds)
+        assert app.status.starts_with("Exported to ")
+        let name = if std.os.windows() { "What's -next-- -a-b- -.md" } else { "What's <next>? \"a|b\" *.md" }
+        assert std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), root.path(), name))?
+    }
+}
+
+test "names Windows keeps for devices" {
+    for n in ["con.md", "NUL.txt", "aux", "Com1.html", "lpt9.md"] { assert sheaf.not_a_device(n) == "_$n" }
+    for n in ["contents.md", "com.md", "com10.md", "null.md", "notes.con"] { assert sheaf.not_a_device(n) == n }
 }

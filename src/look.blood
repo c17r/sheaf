@@ -12,21 +12,36 @@ pub const FACE_CODE: u8 = 21u8
 pub const FACE_CODE_ITALIC: u8 = 22u8
 
 /// `(face, spec, weight)` for each extra face; a spec with a slash is a font file.
-/// The code face of the old `--font-mono` stack: JetBrains Mono when installed, else Menlo.
+/// The code face of the old `--font-mono` stack: JetBrains Mono when installed, else Menlo
+/// (Consolas on Windows).
 pub fn code_family() -> str needs { std.sys.Fs, std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    let dirs = [std.path.join(home, "Library/Fonts"), "/Library/Fonts"]
+    let dirs = if std.os.windows() {
+        [std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? "", "Microsoft/Windows/Fonts"), std.path.join(std.sys.Env.var("SystemRoot") ?? "C:/Windows", "Fonts")]
+    } else {
+        [std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Fonts"), "/Library/Fonts"]
+    }
     for d in dirs {
         if (std.sys.Fs.exists(std.path.join(d, "JetBrainsMono[wght].ttf")) ?? false) || (std.sys.Fs.exists(std.path.join(d, "JetBrainsMono-Regular.ttf")) ?? false) {
             return "JetBrains Mono"
         }
     }
-    "Menlo"
+    if std.os.windows() { "Consolas" } else { "Menlo" }
 }
 
 pub fn extra_fonts() -> Vec<(u8, str, u8)> needs { std.sys.Fs, std.sys.Env } {
-    if !std.os.macos() { return linux_fonts() }
+    if std.os.linux() { return linux_fonts() }
     let fam = code_family()
+    if std.os.windows() {
+        return [
+            (FACE_CODE, fam.clone(), 0u8)
+            (FACE_CODE_ITALIC, if fam == "Consolas" { "Consolas-Italic" } else { "JetBrainsMono-Italic" }, 0u8)
+            (FACE_MONO_BOLD, fam, 3u8)
+            (FACE_ITALIC, "SegoeUI-Italic", 0u8)
+            (FACE_MATH_IT, "Cambria-Italic", 0u8)
+            (FACE_MATH, "Cambria", 0u8)
+            (FACE_MATH_SYM, "Cambria Math", 0u8)
+        ]
+    }
     let it = if fam == "Menlo" { "Menlo-Italic" } else { "JetBrainsMono-Italic" }
     [
         (FACE_CODE, fam.clone(), 0u8)

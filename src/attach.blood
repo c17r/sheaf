@@ -48,8 +48,7 @@ pub fn is_image_mime(mime: str) -> bool { mime.starts_with("image/") }
 
 /// The last component of a path.
 pub fn path_file_name(path: str) -> str {
-    let slash = std.text.rfind(path, "/") ?? std.u64.MAX
-    if slash == std.u64.MAX { path.clone() } else { path[slash + 1..path.len()].clone() }
+    std.path.file_name_in(std.path.host_flavor(), path) catch { std.NotFound => path.clone() }
 }
 
 /// The MIME type a browser would report for a file name, from its extension.
@@ -102,14 +101,59 @@ pub fn attachment_markdown(a: Attachment) -> str {
     if is_image_mime(a.mime_type) { "![${a.filename}](${attachment_url(a.id)})" } else { "[${a.filename}](${attachment_url(a.id)})" }
 }
 
+/// Whether Windows refuses byte `b` in a file name (it also separates with a backslash).
+pub fn windows_refuses(b: u8) -> bool {
+    b < 32u8 || b == '\\' || b == '/' || b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*'
+}
+
+/// `name`, set apart from the devices Windows finds under names like `con` and `nul.txt`.
+pub fn not_a_device(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let dot = std.text.find(lower, ".") ?? lower.len()
+    let base = std.text.trim(lower[0..dot].clone())
+    let numbered = base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base.byte(3) >= '1' && base.byte(3) <= '9'
+    if numbered || base == "con" || base == "prn" || base == "aux" || base == "nul" { "_$name" } else { name.clone() }
+}
+
 /// A file name safe to write in a scratch folder: no path separators or leading dots.
 pub fn scratch_file_name(name: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..name.len() {
         let b = name.byte(i)
-        if b == '/' || b == ':' || b == 0u8 { out.push_byte('_') } else { out.push_byte(b) }
+        if b == '/' || b == ':' || b == 0u8 || (std.os.windows() && windows_refuses(b)) { out.push_byte('_') } else { out.push_byte(b) }
     }
     let t = std.text.trim(std.text.from_utf8_lossy(out.view_of()))
     while t.starts_with(".") { t = t[1..t.len()].clone() }
-    if t.is_empty() { "attachment" } else { t }
+    if t.is_empty() { "attachment" } else if std.os.windows() { not_a_device(t) } else { t }
+}
+
+/// File types that can run code when opened with their default app, on any platform: a library
+/// made on one machine may be opened on another.
+priv const PROGRAM_TYPES: [str; 83] = [
+    // Windows
+    "exe", "com", "bat", "cmd", "scr", "pif", "cpl", "msi", "msp", "mst", "msc", "msix", "msixbundle", "appx", "appxbundle"
+    "appinstaller", "application", "appref-ms", "ps1", "ps1xml", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "sct"
+    "hta", "chm", "reg", "inf", "lnk", "url", "scf", "gadget", "settingcontent-ms", "library-ms", "search-ms", "xll", "diagcab"
+    "iso", "img", "vhd", "vhdx"
+    // macOS
+    "app", "command", "tool", "terminal", "workflow", "action", "scpt", "scptd", "applescript", "pkg", "mpkg", "dmg"
+    "mobileconfig", "prefpane", "fileloc", "inetloc"
+    // Linux
+    "desktop", "appimage", "run", "deb", "rpm", "snap", "flatpak", "flatpakref"
+    // Scripts
+    "sh", "bash", "zsh", "fish", "csh", "ksh", "py", "pyw", "pyz", "rb", "pl", "jar", "jnlp"
+]
+
+/// The extension (`.exe`) of an attachment that can run code when opened, else `.None`.
+pub fn program_type(name: str) -> Option<str> {
+    let t = scratch_file_name(name)
+    // Windows drops trailing dots and spaces, so `x.exe.` opens as `x.exe`.
+    let end = t.len()
+    while end > 0 && (t.byte(end - 1) == '.' || t.byte(end - 1) == ' ') { end -= 1 }
+    let lower = std.text.ascii_lower_str(t[0..end].clone())
+    let dot = std.text.rfind(lower, ".") ?? std.u64.MAX
+    if dot == std.u64.MAX { return .None }
+    let ext = lower[dot + 1..lower.len()].clone()
+    for p in PROGRAM_TYPES { if p == ext { return .Some(".$ext") } }
+    .None
 }

@@ -54,12 +54,18 @@ pub fn config_dir() -> str needs { std.sys.Env } {
     std.path.join(home_dir(), ".sheaf")
 }
 
-pub fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "." }
+/// `$HOME`, or `%USERPROFILE%` on Windows.
+pub fn home_dir() -> str needs { std.sys.Env } { std.sys.home_dir() ?? "." }
 
 pub fn config_path() -> str needs { std.sys.Env } { std.path.join(config_dir(), "config.json") }
 
-pub fn default_library_path() -> str needs { std.sys.Env } {
-    std.path.join(std.path.join(std.path.join(home_dir(), "Documents"), "Sheaf"), "Personal.sheaf")
+/// The folder new libraries go in, under `documents` (`~/Documents` when empty).
+pub fn libraries_dir(documents: str) -> str needs { std.sys.Env } {
+    std.path.join(if documents.is_empty() { std.path.join(home_dir(), "Documents") } else { documents.clone() }, "Sheaf")
+}
+
+pub fn default_library_path(documents: str) -> str needs { std.sys.Env } {
+    std.path.join(libraries_dir(documents), "Personal.sheaf")
 }
 
 priv fn parse_settings(src: str) -> Settings fails { std.json.Bad } {
@@ -159,11 +165,19 @@ pub fn library_file_name(raw: str) -> str {
 }
 
 /// Expands a leading `~/` and makes a relative path absolute against the working directory.
-pub fn resolve_path(raw: str) -> str needs { std.sys.Env } {
+pub fn resolve_path(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let p = std.text.trim(raw)
+    // The plain `std.path` functions take POSIX paths on every host.
+    let host = std.path.host_flavor()
     if p == "~" { return home_dir() }
-    if p.starts_with("~/") { return std.path.join(home_dir(), p[2..p.len()].clone()) }
-    if p.starts_with("/") || p == ":memory:" { return std.path.normalize(p) }
-    let cwd = std.sys.Env.var("PWD") ?? home_dir()
-    std.path.normalize(std.path.join(cwd, p))
+    if p.starts_with("~/") || (std.os.windows() && p.starts_with("~\\")) { return std.path.normalize_in(host, std.path.join_in(host, home_dir(), p[2..p.len()].clone())) }
+    if p == ":memory:" { return p }
+    if std.path.is_abs_in(host, p) { return std.path.normalize_in(host, p) }
+    // Windows shells do not set PWD.
+    let cwd = if std.os.windows() {
+        std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => home_dir() }
+    } else {
+        std.sys.Env.var("PWD") ?? home_dir()
+    }
+    std.path.normalize_in(host, std.path.join_in(host, cwd, p))
 }

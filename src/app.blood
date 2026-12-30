@@ -19,6 +19,14 @@ pub enum Menu { None, Library, PageActions, Export, BookPicker, Sort, CellType, 
 @derive(Copy, Eq, Show)
 pub enum Modal { None, Settings, Library, Import, Presentation }
 
+/// An attachment that can run code, waiting for the user to confirm opening it.
+pub struct ProgramOpen {
+    id: str
+    name: str
+    /// Its extension, with the dot.
+    ext: str
+}
+
 /// A draggable pane divider.
 @derive(Copy, Eq, Show)
 pub enum Edge { Sidebar, PageList, Split }
@@ -104,6 +112,11 @@ pub struct State {
     mode: Mode = Mode.Split
     menu: Menu = Menu.None
     modal: Modal = Modal.None
+    /// Where Windows keeps Documents and Downloads; empty for the ones in the home folder.
+    documents_dir: str = ""
+    downloads_dir: str = ""
+    /// The "can run programs" warning, shown over everything else.
+    confirm_open: Option<ProgramOpen> = .None
     /// Markdown cells showing their inline preview, by cell id.
     md_preview: Vec<str> = []
     todo_help: bool = false
@@ -169,6 +182,9 @@ pub enum Msg {
     SetSort { field: sheaf.SortField, ascending: bool }
     Open(str)
     OpenLink(str)
+    /// Answers to the warning before opening an attachment that can run code.
+    OpenAnyway
+    CancelOpen
     NewPage
     Title(ui.FieldChange)
     TagDraft(ui.FieldChange)
@@ -479,16 +495,19 @@ priv fn persist_settings(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     try { sheaf.save_settings(s.settings)? } catch { std.sys.IoError { .. } => s.status = "Could not save settings to ${sheaf.config_path()}" }
 }
 
-priv fn downloads_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn downloads_dir(s: State) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !s.downloads_dir.is_empty() && (std.sys.Fs.exists(s.downloads_dir) ?? false) { return s.downloads_dir.clone() }
     let home = sheaf.home_dir()
     let dl = std.path.join(home, "Downloads")
     if (std.sys.Fs.exists(dl) ?? false) { dl } else { home }
 }
 
-priv fn write_export(name: str, content: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let path = std.path.join(downloads_dir(), name)
+priv fn write_export(s: State, name: str, content: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let host = std.path.host_flavor()
+    let dir = downloads_dir(s)
+    let path = std.path.join_in(host, dir, if std.os.windows() { sheaf.not_a_device(name) } else { name.clone() })
     let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?; true } catch { std.sys.IoError { .. } => false }
-    if ok { "Exported to ~/Downloads/$name" } else { "Could not write $path" }
+    if ok { if dir == std.path.join_in(host, sheaf.home_dir(), "Downloads") { "Exported to ~/Downloads/$name" } else { "Exported to $path" } } else { "Could not write $path" }
 }
 
 /// Replaces the selection `anchor..caret` of a line with `text`, which may span lines.
@@ -505,9 +524,10 @@ pub fn insert_text(mut s: State, cell: u64, line: u64, anchor: u64, caret: u64, 
 }
 
 /// Opens `target` (a file path or URL) with the desktop's default app: `open` on macOS,
-/// `xdg-open` elsewhere.
+/// the shell's URL handler on Windows (which reports no failures), `xdg-open` elsewhere.
 priv fn open_external(target: str) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command(if std.os.macos() { "open" } else { "xdg-open" })
+    let cmd = std.sys.command(if std.os.macos() { "open" } else if std.os.windows() { "rundll32" } else { "xdg-open" })
+    if std.os.windows() { std.sys.arg(mut cmd, "url.dll,FileProtocolHandler") }
     std.sys.arg(mut cmd, target)
     try { let _ = std.sys.Process.run(cmd)?; true } catch {
         std.sys.IoError { .. } => false
@@ -527,10 +547,14 @@ pub fn run_output(program: str, args: [str]) -> Option<str> needs { std.sys.Proc
 }
 
 /// Whether the desktop prefers a dark appearance. macOS: `defaults read -g AppleInterfaceStyle`.
+/// Windows: the "app mode" under Personalization.
 /// Linux: the freedesktop portal's `color-scheme` (1 = prefer dark), else GNOME's setting.
 pub fn system_dark() -> bool needs { std.sys.Process } {
     if std.os.macos() {
         return (run_output("defaults", ["read", "-g", "AppleInterfaceStyle"]) ?? "").contains("Dark")
+    }
+    if std.os.windows() {
+        return (run_output("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"]) ?? "").contains("0x0")
     }
     let portal = run_output("dbus-send", ["--session", "--print-reply=literal", "--reply-timeout=500", "--dest=org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings.Read", "string:org.freedesktop.appearance", "string:color-scheme"])
     if portal is .Some(out) {
@@ -761,6 +785,8 @@ pub fn handle(mut lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.
     lib.close()
     lib = next
     let fresh = State {}
+    fresh.documents_dir = s.documents_dir.clone()
+    fresh.downloads_dir = s.downloads_dir.clone()
     fresh.mode = s.mode
     fresh.show_panes = s.show_panes
     // Uploaded images stay valid (attachment ids are unique); the main loop frees unused ones.
@@ -819,6 +845,12 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
         }
         .Open(id) => { open_page(lib, mut s, id, mut cmds)? }
         .OpenLink(target) => { open_link(lib, mut s, target, mut cmds)? }
+        .OpenAnyway => {
+            let ask = s.confirm_open.clone()
+            s.confirm_open = .None
+            if ask is .Some(p) { launch_attachment(lib, mut s, p.id)? }
+        }
+        .CancelOpen => { s.confirm_open = .None }
         .NewPage => {
             commit_tag_draft(lib, mut s)?
             s.search.set("")
@@ -1144,7 +1176,7 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
             let pid = page_id(s)
             if pid.is_empty() { return }
             if lib.page(pid, false)? is .Some(p) {
-                s.status = write_export(sheaf.safe_file_name(p.summary.title, "md"), sheaf.page_markdown(p))
+                s.status = write_export(s, sheaf.safe_file_name(p.summary.title, "md"), sheaf.page_markdown(p))
             }
         }
         .ExportHtml => {
@@ -1153,7 +1185,7 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
             if pid.is_empty() { return }
             if lib.page(pid, false)? is .Some(p) {
                 let label = sheaf.tasks.format_timestamp(sheaf.tasks.moment_of_ms(p.summary.updated_at))
-                s.status = write_export(sheaf.safe_file_name(p.summary.title, "html"), sheaf.page_html(p, lib, s.now, label))
+                s.status = write_export(s, sheaf.safe_file_name(p.summary.title, "html"), sheaf.page_html(p, lib, s.now, label))
             }
         }
         .ExportBook(id) => {
@@ -1161,7 +1193,7 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
             let book = if id.is_empty() { if s.page is .Some(p) { p.book_id.clone() } else { "" } } else { id.clone() }
             if book.is_empty() { return }
             if sheaf.book_markdown(lib, book)? is .Some((name, content)) {
-                s.status = write_export(name, content)
+                s.status = write_export(s, name, content)
             }
         }
         .CopyLink => {
@@ -1210,7 +1242,7 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
         }
         .CloseModal => { s.modal = Modal.None; s.menu = Menu.None }
         .Escape => {
-            if s.menu != Menu.None { s.menu = Menu.None } else if s.modal != Modal.None { s.modal = Modal.None } else if s.renaming is .Some(_) { s.renaming = .None } else if s.new_book_open { s.new_book_open = false } else { s.edit_cell = NO_CELL }
+            if s.confirm_open is .Some(_) { s.confirm_open = .None } else if s.menu != Menu.None { s.menu = Menu.None } else if s.modal != Modal.None { s.modal = Modal.None } else if s.renaming is .Some(_) { s.renaming = .None } else if s.new_book_open { s.new_book_open = false } else { s.edit_cell = NO_CELL }
         }
         .NewBookToggle => {
             s.new_book_open = !s.new_book_open
@@ -1270,8 +1302,8 @@ priv fn step(lib: sheaf.Library, mut s: State, move msg: Msg, mut cmds: ui.Cmds<
             let raw = std.text.trim(s.library_path.value)
             if raw.is_empty() {
                 if s.library_tab == 0 && !std.text.trim(s.new_lib_name.value).is_empty() {
-                    let dir = std.path.join(sheaf.home_dir(), "Documents/Sheaf")
-                    s.switch_to = .Some(sheaf.library_file_name(std.path.join(dir, std.text.trim(s.new_lib_name.value))))
+                    let dir = sheaf.libraries_dir(s.documents_dir)
+                    s.switch_to = .Some(sheaf.library_file_name(sheaf.resolve_path(std.path.join(dir, std.text.trim(s.new_lib_name.value)))))
                     s.modal = Modal.None
                 }
                 return
@@ -1485,14 +1517,26 @@ priv fn attach_files(lib: sheaf.Library, mut s: State, cell: u64, line: u64, col
     toast(mut s, if n > 1 { "Attached $n files within Library" } else if rich { "Stored \"$last\" within Library" } else { "Attached \"$last\" within Library" }, mut cmds)
 }
 
-/// Opens a file attachment with its default app, from a scratch copy (as the browser build
-/// opened `/api/attachments/<id>` in a tab).
+/// Opens a file attachment, asking first when its type can run code.
 priv fn open_attachment(lib: sheaf.Library, mut s: State, id: str)
     needs { sheaf.Sql, std.sys.Process, std.sys.Fs, std.sys.Env } fails { sheaf.SqlError } {
+    let .Some((a, _)) = lib.attachment(id)? else { s.status = "Attachment not found"; return }
+    if sheaf.program_type(a.filename) is .Some(ext) {
+        s.confirm_open = .Some(ProgramOpen { id: a.id.clone(), name: a.filename.clone(), ext: ext.clone() })
+        return
+    }
+    launch_attachment(lib, mut s, id)?
+}
+
+/// Opens a file attachment with its default app, from a scratch copy (as the browser build
+/// opened `/api/attachments/<id>` in a tab).
+priv fn launch_attachment(lib: sheaf.Library, mut s: State, id: str)
+    needs { sheaf.Sql, std.sys.Process, std.sys.Fs, std.sys.Env } fails { sheaf.SqlError } {
     let .Some((a, data)) = lib.attachment(id)? else { s.status = "Attachment not found"; return }
-    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "sheaf-attachments")
-    let dir = std.path.join(root, a.id)
-    let path = std.path.join(dir, sheaf.scratch_file_name(a.filename))
+    let host = std.path.host_flavor()
+    let root = std.path.join_in(host, std.sys.temp_dir(), "sheaf-attachments")
+    let dir = std.path.join_in(host, root, a.id)
+    let path = std.path.join_in(host, dir, sheaf.scratch_file_name(a.filename))
     let written = try {
         if !(std.sys.Fs.exists(root) ?? false) { std.sys.Fs.create_dir(root)? }
         if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir(dir)? }

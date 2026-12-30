@@ -4,7 +4,12 @@
 // handles as plain 64-bit integers, so no raw pointers cross into Blood code.
 // Every function returns a SQLite result code unless documented otherwise.
 
+#ifdef _WIN32
+// The SQLite that ships with Windows 10 and later; its header is in the Windows SDK.
+#include <winsqlite/winsqlite3.h>
+#else
 #include <sqlite3.h>
+#endif
 #include <stdint.h>
 #include <string.h>
 

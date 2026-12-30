@@ -129,3 +129,55 @@ test "attachments: attach to Markdown and Text cells, paste, preview" {
         let _ = w.step_with(app, mut sh, text, sheaf.app.draw)
     }
 }
+
+test "attachments: file types that can run code" {
+    for n in ["setup.exe", "Setup.EXE", "a.b.cmd", "x.exe.", "x.exe . ", "run.command", "App.desktop", "tool.sh", "report.pdf.lnk"] {
+        assert sheaf.program_type(n) is .Some(_)
+    }
+    assert sheaf.program_type("report.pdf.EXE") == .Some(".exe")
+    for n in ["report.pdf", "shot.png", "notes.txt", "exe", "my.exe.txt", ""] { assert sheaf.program_type(n) is .None }
+}
+
+test "attachments: a file that can run code opens only after confirming" {
+    provide { sheaf.Sql, std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+            let tmp = std.sys.temp_dir()
+            std.sys.Fs.make_dir_all(tmp)?
+            // The scratch copy is written just before the file is launched.
+            let scratch = std.path.join_in(std.path.host_flavor(), tmp, "sheaf-attachments")
+            let lib = sheaf.Library.open(":memory:", .None, false)?
+            defer lib.close()
+            let _ = lib.create_page(sheaf.NewPage { title: "Files", cells: [sheaf.NewCell { kind: .Markdown, content: "x" }] })?
+            let app = sheaf.app.State {}
+            sheaf.app.load(lib, mut app, sheaf.Settings {})
+            let cmds = ui.Cmds<sheaf.app.Msg>.new()
+            let bat = lib.create_attachment(.None, "setup.bat", "application/octet-stream", std.bytes.of_str("x"))?
+            let pdf = lib.create_attachment(.None, "report.pdf", "application/pdf", std.bytes.of_str("x"))?
+            let link = "/api/attachments/${bat.id}"
+
+            // Both ways of saying no launch nothing; Escape leaves the presentation behind it open.
+            app.modal = sheaf.app.Modal.Presentation
+            for no in [sheaf.app.Msg.CancelOpen, sheaf.app.Msg.Escape] {
+                sheaf.app.update(lib, mut app, .OpenLink(link.clone()), mut cmds)
+                if app.confirm_open is .Some(p) { assert p.name == "setup.bat" && p.ext == ".bat" } else { assert false }
+                let w = ui.Scene.open_in<sheaf.app.Msg>(1, 4096, 1320.0, 820.0)
+                let sh = ui.Window.headless(.Dark)
+                let _ = w.step_with(app, mut sh, ui.OutlineText {}, sheaf.app.draw)
+                sheaf.app.update(lib, mut app, no.clone(), mut cmds)
+                assert app.confirm_open is .None && app.modal == sheaf.app.Modal.Presentation
+                sheaf.app.update(lib, mut app, .OpenAnyway, mut cmds)
+                assert !std.sys.Fs.exists(scratch)?
+            }
+
+            sheaf.app.update(lib, mut app, .OpenLink(link), mut cmds)
+            sheaf.app.update(lib, mut app, .OpenAnyway, mut cmds)
+            assert app.confirm_open is .None && app.status == ""
+            assert std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), scratch, bat.id))?
+
+            // Documents still open straight away.
+            sheaf.app.update(lib, mut app, .OpenLink("/api/attachments/${pdf.id}"), mut cmds)
+            assert app.confirm_open is .None
+            assert std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), scratch, pdf.id))?
+        }
+    }
+}

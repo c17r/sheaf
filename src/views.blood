@@ -418,6 +418,30 @@ pub fn draw_modal(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
     }
 }
 
+/// The warning before opening an attachment that can run code. It names the type itself, since a
+/// long file name can hide its extension. No key confirms it.
+pub fn draw_confirm_open(p: ProgramOpen, mut v: ui.View<Msg>, st: St, g: Geo) {
+    let w = fmin(440.0, g.w - 40.0)
+    v.col("run_scrim", ui.Box { w: .Fill, h: .Fill, style: st.scrim }) { mut v => v.on_click(Msg.CancelOpen) }
+    v.col("run", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("card", ui.Box { w: ui.Sizing.fixed(w), h: .Hug, pad: ui.Insets.all(18.0), style: st.modal }) { mut v =>
+            v.text("t", "Open a file that can run programs?", st.modal_title)
+            gap(mut v, "g0", 1.0, 12.0)
+            v.text("n", ellipsize(mut v, p.name, semi(13.0), w - 36.0), ts(mut v, semi(13.0), st.p.text))
+            gap(mut v, "g1", 1.0, 8.0)
+            let lines = wrap_lines(mut v, "This is a ${p.ext} file. Opening it can run code that changes or damages your computer and files. Only open it if you trust where this library came from.", sans(13.0), w - 36.0, 6)
+            for k in 0..lines.len() {
+                v.row("p$k", ui.Box { w: .Fill, h: ui.Sizing.fixed(19.0), align: .Center }) { mut v => v.text("t", lines[k], st.t13_2) }
+            }
+            gap(mut v, "g2", 1.0, 16.0)
+            v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                button(mut v, "open", "", "Open Anyway", 2u8, false, st, Msg.OpenAnyway)
+                button(mut v, "cancel", "", "Cancel", 1u8, false, st, Msg.CancelOpen)
+            }
+        }
+    }
+}
+
 priv fn draw_settings(s: State, mut v: ui.View<Msg>, st: St, g: Geo) {
     let w = fmin(480.0, g.w - 40.0)
     let bw = w - 36.0

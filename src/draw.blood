@@ -150,6 +150,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             draw_menu(s, mut v, st, g)
         }
         if s.modal != Modal.None { draw_modal(s, mut v, st, g) }
+        if s.confirm_open is .Some(p) { draw_confirm_open(p, mut v, st, g) }
         if !s.status.is_empty() {
             v.col("toast", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 24.0, bottom: 20.0 } }) { mut v =>
                 v.row("t", ui.Box { w: .Hug, h: .Hug, max_w: 560.0, pad: ui.Insets.xy(15.0, 9.0), style: st.toast }) { mut v =>

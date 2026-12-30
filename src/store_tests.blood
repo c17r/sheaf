@@ -12,7 +12,8 @@ test "books, pages, cells, tags, FTS5 search and BLOB attachments persist in one
     provide { sheaf.Sql, std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("sheaf-db")?
         defer std.test.TempDir.close_quiet(move dir)
-        let path = std.path.join(dir.path(), "work.sheaf")
+        // The missing folder is created, whichever separator the host uses.
+        let path = std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), dir.path(), "new"), "work.sheaf")
         let lib = sheaf.Library.open(path, .Some("Work Library"), false)?
         let book = lib.create_book("Architecture", "", "")?
         assert book.name == "Architecture"

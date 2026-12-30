@@ -8,19 +8,21 @@ pub fn main() -> u8 {
     provide { sheaf.Sql, sheaf.app.Platform, std.sys.Host, std.os.Libc, ui.WindowHost } {
         let settings = sheaf.load_settings()
         let args = std.os.args()
-        if !std.os.macos() && !has_display(args) {
+        if std.os.linux() && !has_display(args) {
             let _ = try { std.os.eprint("sheaf: no display to open a window on (WAYLAND_DISPLAY and DISPLAY are unset)\n")?; true } catch { std.os.Errno { .. } => false }
             return 1
         }
-        let raw = sheaf.library_arg(args) ?? (settings.last_library ?? sheaf.default_library_path())
+        let (documents, downloads) = sheaf.app.known_folders()
+        let raw = sheaf.library_arg(args) ?? (settings.last_library ?? sheaf.default_library_path(documents))
         let path = sheaf.library_file_name(sheaf.resolve_path(raw))
         let lib = try { sheaf.Library.open(path, .None, true)? } catch {
             sheaf.SqlError { code, message } => {
                 let _ = try { std.os.eprint("sheaf: cannot open $path: $message ($code)\n")?; true } catch { std.os.Errno { .. } => false }
+                sheaf.app.alert_cannot_open(path, message)
                 return 1
             }
         }
-        let st = sheaf.app.State {}
+        let st = sheaf.app.State { documents_dir: documents, downloads_dir: downloads }
         sheaf.app.boot(lib, mut st, settings, sheaf.app.system_dark())
         sheaf.app.start_view(lib, mut st)
         let r = ui.app.Runner.open<ui.app.Main, sheaf.app.Msg>()

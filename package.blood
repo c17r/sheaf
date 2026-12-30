@@ -24,6 +24,11 @@ Package {
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
             libs: ["sqlite3"]
         }
+        windows: Link {
+            c_sources: ["native/sheaf_sqlite.c", "native/sheaf_win.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["winsqlite3", "ole32", "shell32", "user32", "uuid", "windowscodecs"]
+        }
     }
     test_deps: [Dep { name: "ui.doc", source: .Blood }]
     toolchain: "0.0.28"

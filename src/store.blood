@@ -195,9 +195,7 @@ pub fn fts_query(input: str) -> Option<str> {
 }
 
 priv fn base_name(path: str) -> str {
-    let p = path.clone()
-    let slash = std.text.rfind(p, "/") ?? std.u64.MAX
-    let file = if slash == std.u64.MAX { p } else { p[slash + 1..p.len()].clone() }
+    let file = path_file_name(path)
     let dot = std.text.rfind(file, ".") ?? std.u64.MAX
     if dot == std.u64.MAX || dot == 0 { file } else { file[0..dot].clone() }
 }
@@ -210,7 +208,7 @@ pub fn Library.open(path: str, name: Option<str>, seed: bool) -> Library
     let memory = path == ":memory:"
     let existed = !memory && (std.sys.Fs.exists(path) ?? false)
     if !memory {
-        let dir = std.path.parent(path) ?? ""
+        let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
         // A missing folder that cannot be made surfaces as the open error below.
     if !dir.is_empty() { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false } }
     }
